@@ -42,6 +42,7 @@ final class GoncVpnState {
     private static boolean systemVpnReady;
     private static boolean protectionWaiting;
     private static boolean cleanupPending;
+    private static boolean linkFailed;
     private static long p2pReportVersion;
     private static long inBytes;
     private static long outBytes;
@@ -149,13 +150,14 @@ final class GoncVpnState {
     }
 
     static synchronized boolean protectionWaiting() { return protectionWaiting; }
+    static synchronized boolean linkFailed() { return linkFailed; }
     static synchronized boolean cleanupPending() { return cleanupPending; }
     static synchronized void clearProtection() {
-        protectionWaiting = false; cleanupPending = false; systemVpnReady = false;
+        protectionWaiting = false; cleanupPending = false; systemVpnReady = false; linkFailed = false;
     }
 
     static synchronized boolean isRunning() {
-        return protectionWaiting || cleanupPending || CONNECTING.equals(status) || CONNECTED.equals(status) || STOPPING.equals(status);
+        return linkFailed || protectionWaiting || cleanupPending || CONNECTING.equals(status) || CONNECTED.equals(status) || STOPPING.equals(status);
     }
 
     static synchronized List<LogEntry> logsAfter(long lastId) {
@@ -174,6 +176,7 @@ final class GoncVpnState {
             status = CONNECTING;
             protectionWaiting = false;
             cleanupPending = false;
+            linkFailed = false;
             endpoint = "";
             error = "";
             // Match the file modules' TransferMetrics.reset() so the initial label
@@ -296,6 +299,7 @@ final class GoncVpnState {
     static void setSystemVpnReady(boolean ready) {
         Listener snapshot;
         synchronized (GoncVpnState.class) {
+            if (linkFailed && ready) return;
             systemVpnReady = ready;
             if (ready) {
                 protectionWaiting = false;
@@ -311,12 +315,24 @@ final class GoncVpnState {
 
     static void setProtectionWaiting(boolean captured, String reason) {
         synchronized (GoncVpnState.class) {
+            if (linkFailed) return;
             protectionWaiting = captured;
             status = CONNECTING;
             systemVpnReady = false;
             endpoint = "";
             p2pStatus = "reconnecting";
             error = reason == null ? "" : reason;
+        }
+        notifyState();
+    }
+
+    static void setLinkFailed(String message) {
+        synchronized (GoncVpnState.class) {
+            linkFailed = true;
+            protectionWaiting = false;
+            systemVpnReady = false;
+            status = ERROR;
+            error = message;
         }
         notifyState();
     }

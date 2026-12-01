@@ -389,4 +389,5 @@
     <string name="nearby_not_paired_title">Pair again with %1$s</string>
     <string name="nearby_not_paired_body">%1$s no longer recognizes the pairing with this phone, maybe because it was forgotten there. Forget the pairing here too, then tap Pair to pair again.</string>
     <string name="nearby_forget_pairing">Forget pairing</string>
+    <string name="vpn_link_failed">VPN interface stopped. Disconnect and start the VPN again. %1$s</string>
 </resources>

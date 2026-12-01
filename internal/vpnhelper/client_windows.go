@@ -137,19 +137,6 @@ func (c *Client) Close() error {
 	return c.conn.Close()
 }
 
-func (c *Client) call(req request) (response, error) {
-	return c.callWithTrace(req, nil)
-}
-
-func (c *Client) callWithTrace(req request, trace func(string)) (response, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err := c.enc.Encode(req); err != nil {
-		return response{}, err
-	}
-	return readResponse(c.dec, trace)
-}
-
 func randomToken() (string, error) {
 	var buf [32]byte
 	if _, err := rand.Read(buf[:]); err != nil {

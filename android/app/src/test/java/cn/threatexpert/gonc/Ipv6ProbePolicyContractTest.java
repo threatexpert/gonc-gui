@@ -23,12 +23,12 @@ public class Ipv6ProbePolicyContractTest {
         String restart = source.substring(begin, end);
         assertFalse(restart.contains("establishInterface("));
         assertTrue(restart.contains("synchronized (engineLock)"));
-        assertTrue(restart.contains("Mobilegonc.startFlowRelayWithBorrowedFd(tun.getFd(), endpoint, \"tun0\", mtu, \"warn\", true, rejectIpv6)"));
+        assertTrue(restart.contains("Mobilegonc.startFlowRelayWithListener(tun.getFd(), endpoint, \"tun0\", mtu, \"warn\", true, rejectIpv6,"));
         assertFalse(restart.contains("detachFd("));
         assertFalse(restart.contains("ParcelFileDescriptor.dup("));
         assertFalse(source.contains("ParcelFileDescriptor.adoptFd("));
-        assertTrue(restart.indexOf("Mobilegonc.stopFlowRelay()") < restart.indexOf("Mobilegonc.startFlowRelayWithBorrowedFd("));
-        assertTrue(restart.indexOf("Mobilegonc.startFlowRelayWithBorrowedFd(") < restart.indexOf("flowRelayRunning = true"));
+        assertTrue(restart.indexOf("Mobilegonc.stopFlowRelay()") < restart.indexOf("Mobilegonc.startFlowRelayWithListener("));
+        assertTrue(restart.indexOf("Mobilegonc.startFlowRelayWithListener(") < restart.indexOf("flowRelayRunning = true"));
         assertTrue(restart.indexOf("flowRelayRunning = true") < restart.indexOf("markConnected()"));
     }
 

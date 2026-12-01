@@ -150,6 +150,32 @@ func TestProtectionDetailsRetainDNSAndCaptureUntilStop(t *testing.T) {
 	}
 }
 
+func TestDeviceFailureSurvivesReconnectUntilManualStop(t *testing.T) {
+	tracker := newVPNDetailsTracker(Request{DisconnectProtection: true}, nil)
+	now := time.Now()
+	tracker.connection("connected", now)
+	tracker.routes("applied", nil, nil, nil)
+	if !tracker.linkFailed(errors.New("adapter removed")) {
+		t.Fatal("missed device failure")
+	}
+	tracker.connection("disconnected", now)
+	tracker.connection("connected", now)
+	tracker.socksReady()
+	tracker.routes("applied", nil, nil, nil)
+	d := tracker.snapshot(now)
+	if !d.LinkFailed || !d.Running || d.CaptureActive || d.Ready || d.RouteState != "error" || d.ConfigurationError != "adapter removed" {
+		t.Fatal(d)
+	}
+	tracker.beginStop()
+	if tracker.linkFailed(errors.New("stop")) {
+		t.Fatal("reported a device failure during stop")
+	}
+	tracker.finish(now)
+	if d := tracker.snapshot(now); d.Running || d.RouteState != "stopped" {
+		t.Fatal(d)
+	}
+}
+
 func TestEndedSessionStaysRunningUntilUserStopsProtection(t *testing.T) {
 	p := newVPNProtection()
 	p.captured.Store(true)

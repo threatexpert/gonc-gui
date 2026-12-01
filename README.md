@@ -303,7 +303,11 @@ with a 4096-entry limit. The app rejects IPv6 TCP and UDP locally when IPv6
 routes are configured and the exit probe fails. A tunnel reconnection triggers
 another probe.
 
-The Android VPN service calls `Mobilegonc.startFlowRelayWithBorrowedFd` with
+The VPN configures a 15-second idle timeout for established UDP flows to destination port 53. Other ports use 60 seconds. Traffic forwarded in either direction restarts the idle timer.
+
+With device-error reporting enabled, a terminal TUN failure prompts you to disconnect and reconnect manually. The app keeps its VPN routes until you stop it. At the default warning level, the first forwarding error of each class is logged immediately and repeats are counted over ten seconds. An IPv4 ping may be answered locally. To check the exit, use a connection through the proxy, as the IPv6 probe does.
+
+The Android VPN service calls `Mobilegonc.startFlowRelayWithListener` with
 deferred TCP handshakes enabled and local IPv6 rejection set by the exit probe.
 In the Go binding, `StartFlowRelayWithPolicy` exposes the same two settings.
 The five-argument `StartFlowRelay` uses early TCP handshakes and leaves local

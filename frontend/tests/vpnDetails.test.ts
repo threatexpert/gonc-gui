@@ -16,6 +16,10 @@ const sample = (patch: Partial<VPNDetails> = {}): VPNDetails => ({
 test('protection lock follows capture independently of tunnel readiness', () => {
   const protectedSession = sample({disconnectProtection: true, captureActive: true});
   assert.equal(vpnProtectionHint(undefined, false), undefined);
+  const failed = {...protectedSession, routeState: 'error', linkFailed: true};
+  assert.equal(vpnPhase(failed, true), 'error');
+  assert.equal(vpnProtectionHint(failed, true), undefined);
+  assert.equal(vpnProtectionHint({...failed, linuxOutput: 'routed'}, true, true), undefined);
   assert.equal(vpnProtectionHint(undefined, true), 'protectionConfigured');
   assert.equal(vpnProtectionHint({...protectedSession, captureActive: false}, true), 'protectionConfigured');
   assert.equal(vpnProtectionHint(protectedSession, false), 'protectionActive');

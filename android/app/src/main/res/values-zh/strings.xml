@@ -382,4 +382,5 @@
     <string name="nearby_not_paired_title">需要与 %1$s 重新配对</string>
     <string name="nearby_not_paired_body">%1$s 已不再识别与本机的配对，可能已在那边忘记了本机。请在这里也忘记该配对，然后点击“配对”重新配对。</string>
     <string name="nearby_forget_pairing">忘记配对</string>
+    <string name="vpn_link_failed">VPN 接口已停止收发。请先断开 VPN，再重新连接。%1$s</string>
 </resources>

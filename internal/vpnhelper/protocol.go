@@ -8,16 +8,17 @@ import (
 )
 
 const (
-	OpHello   = "hello"
-	OpStart   = "start"
-	OpDNS     = "dns"
-	OpProxy   = "proxy"
-	OpPrepare = "prepare"
-	OpRefresh = "refresh"
-	OpSeal    = "sealOutput"
-	OpResume  = "resumeProtectedRoutes"
-	OpStop    = "stop"
-	OpExit    = "exit"
+	OpHello      = "hello"
+	OpStart      = "start"
+	OpDNS        = "dns"
+	OpLinkStatus = "linkStatus"
+	OpProxy      = "proxy"
+	OpPrepare    = "prepare"
+	OpRefresh    = "refresh"
+	OpSeal       = "sealOutput"
+	OpResume     = "resumeProtectedRoutes"
+	OpStop       = "stop"
+	OpExit       = "exit"
 )
 
 type request struct {

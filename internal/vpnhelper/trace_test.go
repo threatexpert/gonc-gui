@@ -15,6 +15,44 @@ import (
 	"gonc-gui/internal/vpnconfig"
 )
 
+func TestBusyHelperLinkPollDoesNotDelayACommand(t *testing.T) {
+	c, h := net.Pipe()
+	defer c.Close()
+	defer h.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	_ = c.SetDeadline(deadline)
+	_ = h.SetDeadline(deadline)
+	client := &Client{conn: c, enc: json.NewEncoder(c), dec: json.NewDecoder(c)}
+	dec, enc := json.NewDecoder(h), json.NewEncoder(h)
+	done := make(chan error, 1)
+	go func() { done <- client.UpdateProxy("127.0.0.1:1080") }()
+	var req request
+	if err := dec.Decode(&req); err != nil || req.Op != OpProxy {
+		t.Fatalf("expected proxy update, got %+v, %v", req, err)
+	}
+	// The helper hasn't completed its current command. Poll must return
+	// immediately without sending a frame or waiting for the response.
+	if err := client.PollLinkError(); err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.Encode(response{OK: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	go func() { done <- client.PollLinkError() }()
+	if err := dec.Decode(&req); err != nil || req.Op != OpLinkStatus {
+		t.Fatalf("expected link poll, got %+v, %v", req, err)
+	}
+	if err := enc.Encode(response{Error: "adapter removed"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err == nil || err.Error() != "adapter removed" {
+		t.Fatal(err)
+	}
+}
+
 func TestStartTraceStreamsBeforeCompletion(t *testing.T) {
 	for _, failure := range []bool{false, true} {
 		c, h := net.Pipe()

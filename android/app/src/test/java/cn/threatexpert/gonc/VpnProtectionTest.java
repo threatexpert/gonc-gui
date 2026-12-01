@@ -56,6 +56,26 @@ public class VpnProtectionTest {
         assertEquals(VpnQrPayload.Kind.INVALID, VpnQrPayload.parse(root.toString()).kind);
     }
 
+    @Test public void failedLinkKeepsStopAvailableAcrossUpstreamReconnect() {
+        GoncVpnState.startConnecting("test", false);
+        GoncVpnState.setSystemVpnReady(true);
+        GoncVpnState.setLinkFailed("TUN read failed");
+        GoncVpnState.setProtectionWaiting(true, "offline");
+        GoncVpnState.setSystemVpnReady(true);
+        assertTrue(GoncVpnState.isRunning());
+        assertFalse(GoncVpnState.systemVpnReady());
+        assertFalse(GoncVpnState.protectionWaiting());
+        assertEquals(GoncVpnState.ERROR, GoncVpnState.status());
+        assertEquals("TUN read failed", GoncVpnState.error());
+        GoncVpnState.clearProtection();
+        GoncVpnState.setStatus(GoncVpnState.DISCONNECTED);
+        assertFalse(GoncVpnState.isRunning());
+        GoncVpnState.startConnecting("test", false);
+        GoncVpnState.setSystemVpnReady(true);
+        assertTrue(GoncVpnState.systemVpnReady());
+        GoncVpnState.setStatus(GoncVpnState.DISCONNECTED);
+    }
+
     @Test public void protectionAndFailedCleanupKeepStopAvailable() {
         GoncVpnState.startConnecting("test", false);
         GoncVpnState.setSystemVpnReady(true);

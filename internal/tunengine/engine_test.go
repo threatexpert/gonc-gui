@@ -105,6 +105,62 @@ func TestLifecycleErrorsAndRestart(t *testing.T) {
 	}
 }
 
+type reportingDevice struct {
+	testLink
+	failure chan error
+}
+
+func (d reportingDevice) LinkFailure() <-chan error { return d.failure }
+
+func TestActiveRelayReportsDeviceFailure(t *testing.T) {
+	d := reportingDevice{testLink{channel.New(16, 1400, "")}, make(chan error, 1)}
+	c := controller{open: func(string, uint32) (device.Device, error) { return d, nil }}
+	if err := c.Start(testConfig()); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Stop()
+	if c.active.LinkFailure() == nil {
+		t.Skip("dependency predates device notifications")
+	}
+	want := errors.New("test driver stopped")
+	d.failure <- want
+	deadline := time.Now().Add(2 * time.Second)
+	for !errors.Is(c.linkError(), want) {
+		if time.Now().After(deadline) {
+			t.Fatal("missing FlowRelay device failure")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestLinkErrorBelongsToTheCurrentDevice(t *testing.T) {
+	first := make(chan error, 1)
+	current := make(chan error, 1)
+	c := controller{active: &relaySession{failure: first}}
+	if err := c.linkError(); err != nil {
+		t.Fatal(err)
+	}
+	c.active = &relaySession{failure: current}
+	first <- errors.New("previous device stopped")
+	if err := c.linkError(); err != nil {
+		t.Fatalf("stale device failure: %v", err)
+	}
+	want := errors.New("adapter removed")
+	current <- want
+	close(current)
+	for range 2 {
+		if !errors.Is(c.linkError(), want) {
+			t.Fatal("current device failure not retained")
+		}
+	}
+	normal := make(chan error)
+	close(normal)
+	c.active = &relaySession{failure: normal}
+	if err := c.linkError(); err != nil {
+		t.Fatalf("normal close: %v", err)
+	}
+}
+
 func TestConcurrentStartsOnlyOpenOnce(t *testing.T) {
 	opens := 0
 	c := controller{open: func(name string, mtu uint32) (device.Device, error) { opens++; return memoryDevice(name, mtu) }}

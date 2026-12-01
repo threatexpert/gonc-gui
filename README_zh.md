@@ -259,7 +259,12 @@ Android 可能会限制长时间运行的后台任务。请允许 Gonc 忽略电
 桌面端和 Android VPN 都使用 `go.mod` 固定的 FlowRelay 版本，把 TUN 流量交给
 gonc 报告的本地 SOCKS5 端点。Windows 使用 Wintun。Android 由 Java 持有原始
 TUN 描述符，FlowRelay 在启动时同步复制它，并在启动失败或停止时关闭自己的副本。
-VPN 服务调用 `Mobilegonc.startFlowRelayWithBorrowedFd`，启用延迟 TCP 握手，
+
+VPN 为目的端口 53 的已建 UDP 流配置 15 秒空闲超时，其他端口为 60 秒。任一方向成功转发一条数据报都会重新计时。
+
+TUN 设备报告永久读写故障时，客户端提示手动断开并重连，原有路由留到停止时清理。默认 warn 级别立即记录每类转发错误的首次失败，并汇总十秒内的重复次数。IPv4 ping 可能由本地协议栈应答。检查出口可用性应通过代理发起实际请求，客户端的 IPv6 探测就使用该路径。
+
+VPN 服务调用 `Mobilegonc.startFlowRelayWithListener`，启用延迟 TCP 握手，
 并根据出口探测结果决定是否在本地拒绝 IPv6。Go 绑定的 `StartFlowRelayWithPolicy`
 也接受这两个选项。五参数入口 `StartFlowRelay` 会先完成本地 TCP 握手，关闭本地
 IPv6 拒绝策略。外部 AAR 客户端升级时，需要把 VPN 方法调用改为新的 FlowRelay 名称。

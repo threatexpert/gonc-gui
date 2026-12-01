@@ -26,8 +26,10 @@ func (c *Client) Start(config vpnconfig.Config) ([]string, error) {
 func (c *Client) StartWithTrace(config vpnconfig.Config, trace func(string)) ([]string, error) {
 	return c.Start(config)
 }
-func (c *Client) Stop() error  { return nil }
-func (c *Client) Close() error { return nil }
+func (c *Client) PollLinkError() error { return nil }
+func (c *Client) LinkError() error     { return nil }
+func (c *Client) Stop() error          { return nil }
+func (c *Client) Close() error         { return nil }
 func (c *Client) UpdateDNS([]string) ([]string, error) {
 	return nil, fmt.Errorf("unsupported platform")
 }

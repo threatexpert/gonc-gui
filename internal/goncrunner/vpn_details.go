@@ -10,6 +10,7 @@ import (
 // VPNDetails describes this application's session and route configuration, not
 // an audit of the OS routing table or a measurement of the whole network card.
 type VPNDetails struct {
+	LinkFailed           bool     `json:"linkFailed,omitempty"`
 	LinuxOutput          string   `json:"linuxOutput,omitempty"`
 	DisconnectProtection bool     `json:"disconnectProtection"`
 	CaptureActive        bool     `json:"captureActive"`
@@ -126,7 +127,7 @@ func (v *vpnDetailsTracker) connectionReport(report P2PStatusReport, now time.Ti
 func (v *vpnDetailsTracker) socksReady() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if !v.data.Running || v.stopping {
+	if !v.data.Running || v.stopping || v.data.LinkFailed {
 		return
 	}
 	v.data.Ready = v.data.TunnelOnly && v.data.Connected
@@ -161,6 +162,19 @@ func (v *vpnDetailsTracker) traffic(in, out int64, inBps, outBps float64, final 
 	v.data.TrafficAt = now.Format(time.RFC3339Nano)
 }
 
+func (v *vpnDetailsTracker) linkFailed(err error) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if !v.data.Running || v.stopping || v.data.LinkFailed {
+		return false
+	}
+	v.data.LinkFailed = true
+	v.data.CaptureActive, v.data.Ready = false, false
+	v.data.RouteState = "error"
+	v.data.ConfigurationError = err.Error()
+	return true
+}
+
 // Publish only acknowledged helper state. DNS capture survives route withdrawal.
 func (v *vpnDetailsTracker) linuxOutput(sealed, routesWithdrawn bool) {
 	v.mu.Lock()
@@ -181,7 +195,7 @@ func (v *vpnDetailsTracker) linuxOutput(sealed, routesWithdrawn bool) {
 func (v *vpnDetailsTracker) routes(state string, routes, bypass, dns []string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if !v.data.Running || v.stopping {
+	if !v.data.Running || v.stopping || v.data.LinkFailed {
 		return
 	}
 	v.data.RouteState = state
@@ -209,7 +223,7 @@ func (v *vpnDetailsTracker) routes(state string, routes, bypass, dns []string) {
 func (v *vpnDetailsTracker) configurationFailed(err error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if !v.data.Running || v.stopping {
+	if !v.data.Running || v.stopping || v.data.LinkFailed {
 		return
 	}
 	v.data.RouteState = "error"
@@ -293,13 +307,16 @@ func (v *vpnDetailsTracker) publish() {
 	v.sink(e)
 }
 
-func (v *vpnDetailsTracker) publishUntil(done <-chan struct{}) {
+func (v *vpnDetailsTracker) publishUntil(done <-chan struct{}, checkLink func()) {
 	v.publish()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
+			if checkLink != nil {
+				checkLink()
+			}
 			v.publish()
 		case <-done:
 			return

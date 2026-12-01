@@ -329,6 +329,7 @@ const text = {
     vpnFailureUnknown: '底层未提供具体原因，请查看活动日志。',
     vpnConfigurationFailureUnknown: '未能获取失败原因，请查看活动日志。',
     vpnLastConfigurationFailure: '最近 VPN 配置失败',
+    vpnDeviceStopped: 'VPN 设备已停止，请停止并重新启动 VPN',
     vpnViewActivityLog: '查看活动日志',
     vpnFailureDetails: '展开失败详情',
     passphrase: '口令',
@@ -658,6 +659,7 @@ const text = {
     vpnFailureUnknown: 'No specific reason was reported. Check the activity log.',
     vpnConfigurationFailureUnknown: 'The failure reason is unavailable. Check the activity log.',
     vpnLastConfigurationFailure: 'Last VPN configuration failure',
+    vpnDeviceStopped: 'VPN device stopped. Stop and restart VPN.',
     vpnViewActivityLog: 'View activity log',
     vpnFailureDetails: 'Show failure details',
     passphrase: 'Passphrase',
@@ -1414,7 +1416,7 @@ function App() {
   const vpnRetryCountdown = vpnRetrySeconds(vpnSnapshot, performance.now());
   const vpnAttempt = vpnAttemptStage(vpnDetails);
   useEffect(() => {
-    if (vpnStopRequested.current || !vpnDetails?.running) return;
+    if (vpnStopRequested.current || !vpnDetails?.running || vpnDetails.linkFailed) return;
     if (vpnConnectionPhase === 'connected') {
       if (!vpnDetails.tunnelOnly) notifyVpnStarted();
       notifyVpnTunnelRestored();
@@ -1426,7 +1428,7 @@ function App() {
   const vpnPhaseLabels = {
     idle: t.disconnected, connecting: t[vpnAttempt], configuring: t.vpnConfiguring,
     connected: t.connectedShort, reconnecting: t[vpnAttempt],
-    restoring: t.vpnRestoring, error: t.vpnConfigurationFailed,
+    restoring: t.vpnRestoring, error: vpnDetails?.linkFailed ? t.vpnDeviceStopped : t.vpnConfigurationFailed,
     retryWait: vpnRetryCountdown > 0
       ? (vpnDetails?.everReady ? t.vpnRetryInterruptedIn : t.vpnRetryFailedIn).replace('{seconds}', String(vpnRetryCountdown))
       : t.vpnRetrying,
@@ -3717,7 +3719,7 @@ function App() {
           </div>
           {vpnShowConfigurationFailure && (
             <div className="vpn-configuration-failure" role="status">
-              <p>{t.vpnLastConfigurationFailure}：{vpnConfigurationSummary || t.vpnConfigurationFailureUnknown}</p>
+              <p>{vpnDetails?.linkFailed ? t.vpnLastFailure : t.vpnLastConfigurationFailure}：{vpnConfigurationSummary || t.vpnConfigurationFailureUnknown}</p>
               {vpnConfigurationFailureReason && vpnConfigurationFailureReason !== vpnConfigurationSummary && (
                 <details key={vpnConfigurationFailureReason}>
                   <summary>{t.vpnFailureDetails}</summary>

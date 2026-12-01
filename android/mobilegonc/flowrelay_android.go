@@ -28,7 +28,12 @@ func StartFlowRelayWithPolicy(fd int, proxyURL string, deviceName string, mtu in
 // StartFlowRelayWithBorrowedFd starts FlowRelay on a borrowed VpnService fd using a SOCKS5 endpoint.
 // Keep its ParcelFileDescriptor open through this call. After a successful
 // start the engine owns a separate close-on-exec descriptor.
-func StartFlowRelayWithBorrowedFd(fd int, proxyURL string, deviceName string, mtu int, logLevel string, deferredTCP bool, rejectIPv6 bool) (err error) {
+func StartFlowRelayWithBorrowedFd(fd int, proxyURL string, deviceName string, mtu int, logLevel string, deferredTCP bool, rejectIPv6 bool) error {
+	return StartFlowRelayWithListener(fd, proxyURL, deviceName, mtu, logLevel, deferredTCP, rejectIPv6, nil)
+}
+
+// StartFlowRelayWithListener borrows the fd and reports terminal device errors until the session closes.
+func StartFlowRelayWithListener(fd int, proxyURL string, deviceName string, mtu int, logLevel string, deferredTCP bool, rejectIPv6 bool, listener FlowRelayListener) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("panic starting FlowRelay: %v", r)
@@ -48,6 +53,15 @@ func StartFlowRelayWithBorrowedFd(fd int, proxyURL string, deviceName string, mt
 	}
 	config := flowRelayConfig(deviceName, proxyURL, mtu, logLevel, deferredTCP, rejectIPv6)
 	flowRelaySession, err = tunengine.StartWithBorrowedFD(fd, config)
+	if err == nil && listener != nil {
+		if failures := flowRelaySession.LinkFailure(); failures != nil {
+			go func() {
+				if cause, ok := <-failures; ok && cause != nil {
+					listener.LinkFailed(cause.Error())
+				}
+			}()
+		}
+	}
 	return err
 }
 

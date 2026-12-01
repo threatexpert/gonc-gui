@@ -10,6 +10,8 @@ import (
 
 type Session struct{}
 
+func LinkError() error { return nil }
+
 func CheckRuntime() error {
 	return fmt.Errorf("Windows VPN is only supported on Windows")
 }

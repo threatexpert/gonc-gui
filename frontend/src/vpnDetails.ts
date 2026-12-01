@@ -1,6 +1,7 @@
 export type VPNDetails = {
   disconnectProtection?: boolean;
   captureActive?: boolean;
+  linkFailed?: boolean;
   linuxOutput?: 'sealed' | 'routed';
   revision: number;
   running: boolean;
@@ -39,7 +40,7 @@ export function vpnDNSLabel(data: VPNDetails | undefined, systemDNS: string): st
 export function vpnProtectionHint(session: VPNDetails | undefined, configured: boolean, linux = false) {
   const pending = linux ? "linuxPending" : "protectionConfigured";
   if (!session?.running) return configured ? pending : undefined;
-  if (!session.disconnectProtection || session.tunnelOnly) return undefined;
+  if (session.linkFailed || !session.disconnectProtection || session.tunnelOnly) return undefined;
   if (session.routeState === 'stopping') return pending;
   if (session.linuxOutput === 'sealed') return session.everReady ? 'linuxReconnecting' : 'linuxConnecting';
   if (session.linuxOutput === 'routed') return 'linuxRouted';
@@ -90,7 +91,7 @@ export function vpnFailureLogIndex(logs: readonly VPNFailureLog[], runId: number
   if (runId <= 0) return -1;
   for (let i = logs.length - 1; i >= 0; i--) {
     const log = logs[i];
-    if (log.mode === 'vpnClient' && log.clientRunId === runId && /^System VPN (start|pause) failed:/.test(log.message)) return i;
+    if (log.mode === 'vpnClient' && log.clientRunId === runId && /^System VPN (start|pause|link) failed:/.test(log.message)) return i;
   }
   return -1;
 }

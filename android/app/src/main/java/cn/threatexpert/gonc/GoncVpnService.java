@@ -55,6 +55,7 @@ public final class GoncVpnService extends VpnService {
     private mobilegonc.Session goncSession;
     private Runnable releaseMulticast;
     private boolean flowRelayRunning;
+    private long relayGeneration; // guarded by engineLock
     private boolean stopRequested;
     private boolean stopWorkerRunning;
     private volatile String lastGoncMessage = "";
@@ -202,7 +203,7 @@ public final class GoncVpnService extends VpnService {
                     monitorIpv6Reconnects(tunnelReady, probeRevision, selectedDns, dnsServers, routeCidrs, effectiveMtu);
                 }
             } catch (Throwable error) {
-                if (isStopRequested()) return;
+                if (isStopRequested() || GoncVpnState.linkFailed()) return;
                 GoncCrashReporter.recordNonFatal(this, "VPN start failed", error);
                 log("error", error.getMessage() == null ? error.toString() : error.getMessage());
                 GoncVpnState.setError(error.getMessage() == null ? error.toString() : error.getMessage());
@@ -232,7 +233,7 @@ public final class GoncVpnService extends VpnService {
         String activeEndpoint = "";
         boolean policyChosen = false, rejectIpv6 = false;
         List<String> activeDns = null;
-        while (!isStopRequested()) {
+        while (!isStopRequested() && !GoncVpnState.linkFailed()) {
             ProtectedTunnelAttempt attempt = new ProtectedTunnelAttempt();
             protectedAttempt = attempt;
             TunnelReadySignal ready = new TunnelReadySignal();
@@ -256,7 +257,7 @@ public final class GoncVpnService extends VpnService {
                         policyChosen = true;
                     }
                     synchronized (engineLock) {
-                        if (isStopRequested() || attempt.lost()) continue;
+                        if (isStopRequested() || attempt.lost() || GoncVpnState.linkFailed()) continue;
                         if (!hasCapture()) {
                             installInterface(captureIpv6, activeDns, routes, mtu, endpoint, rejectIpv6);
                         } else if (!flowRelayRunning) {
@@ -346,7 +347,7 @@ public final class GoncVpnService extends VpnService {
     // Keep the previous interface alive until the engine has started on the new TUN.
     private void installInterface(boolean captureIpv6, List<String> dns, String routes, int mtu, String endpoint, boolean rejectIpv6) throws Exception {
         synchronized (engineLock) {
-            if (isStopRequested()) return;
+            if (isStopRequested() || GoncVpnState.linkFailed()) return;
             GoncVpnState.setSystemVpnReady(false);
             ParcelFileDescriptor next = establishInterface(captureIpv6, dns, routes, mtu);
             if (next == null) throw new IllegalStateException("Could not establish VPN interface");
@@ -369,7 +370,7 @@ public final class GoncVpnService extends VpnService {
     // failure records without removing the VPN routes.
     private void restartEngine(String endpoint, int mtu, boolean rejectIpv6) throws Exception {
         synchronized (engineLock) {
-            if (isStopRequested()) return;
+            if (isStopRequested() || GoncVpnState.linkFailed()) return;
             GoncVpnState.setSystemVpnReady(false);
             ParcelFileDescriptor tun;
             boolean wasRunning;
@@ -378,6 +379,7 @@ public final class GoncVpnService extends VpnService {
                 wasRunning = flowRelayRunning;
             }
             if (tun == null) throw new IllegalStateException("VPN interface is not available");
+            final long generation = ++relayGeneration;
             if (wasRunning) {
                 if (disconnectProtection) Mobilegonc.stopFlowRelayWithError();
                 else Mobilegonc.stopFlowRelay();
@@ -386,11 +388,25 @@ public final class GoncVpnService extends VpnService {
             if (isStopRequested()) return;
             // Go duplicates this borrowed fd synchronously. engineLock keeps the
             // Java descriptor alive until the call returns.
-            Mobilegonc.startFlowRelayWithBorrowedFd(tun.getFd(), endpoint, "tun0", mtu, "warn", true, rejectIpv6);
+            Mobilegonc.startFlowRelayWithListener(tun.getFd(), endpoint, "tun0", mtu, "warn", true, rejectIpv6,
+                    reason -> onLinkFailed(generation, reason));
             synchronized (lock) { flowRelayRunning = true; }
             log("info", "FlowRelay started with deferred TCP handshakes and local IPv6 rejection=" + rejectIpv6);
             if (!isStopRequested() && !disconnectProtection) markConnected();
         }
+    }
+
+    private void onLinkFailed(long generation, String reason) {
+        synchronized (engineLock) {
+            synchronized (lock) {
+                if (generation != relayGeneration || stopRequested || !flowRelayRunning
+                        || GoncVpnState.linkFailed() || VpnService.prepare(this) != null) return;
+                String message = getString(R.string.vpn_link_failed, reason);
+                GoncVpnState.setLinkFailed(message);
+                log("error", message);
+            }
+        }
+        updateNotification(notificationStatusText());
     }
 
     private List<String> selectedDns(String configured, boolean ipv6Available) {
@@ -404,7 +420,7 @@ public final class GoncVpnService extends VpnService {
     private void monitorIpv6Reconnects(TunnelReadySignal ready, long revision, List<String> activeDns,
                              String configuredDns, String routes, int mtu) throws Exception {
         boolean waitingForReconnect = false;
-        while (!isStopRequested()) {
+        while (!isStopRequested() && !GoncVpnState.linkFailed()) {
             Thread.sleep(250);
             if (!"connected".equals(normalizeP2PStatus(GoncVpnState.p2pStatus()))) {
                 if (!waitingForReconnect) GoncVpnState.setPeerIpv6("waiting");
@@ -709,7 +725,7 @@ public final class GoncVpnService extends VpnService {
                 synchronized (lock) {
                     goncSession = null;
                 }
-                if (!stopRequested) {
+                if (!stopRequested && !GoncVpnState.linkFailed()) {
                     GoncVpnState.setError(buildStopError(exitCode));
                     stopVpn();
                 }
@@ -717,6 +733,7 @@ public final class GoncVpnService extends VpnService {
 
             @Override
             public void error(String message) {
+                if (isStopRequested() || GoncVpnState.linkFailed()) return;
                 GoncVpnState.setError(message);
                 stopVpn();
             }
@@ -832,7 +849,7 @@ public final class GoncVpnService extends VpnService {
     }
 
     private void stopVpn(boolean stopSelfWhenDone) {
-        boolean keepError = GoncVpnState.ERROR.equals(GoncVpnState.status()) && !GoncVpnState.cleanupPending();
+        boolean keepError = GoncVpnState.ERROR.equals(GoncVpnState.status()) && !GoncVpnState.cleanupPending() && !GoncVpnState.linkFailed();
         boolean nothingToStop;
         synchronized (lock) {
             if (stopWorkerRunning) {

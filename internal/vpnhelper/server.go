@@ -154,6 +154,14 @@ func Run(connectAddr, token string) (result error) {
 				continue
 			}
 			_ = enc.Encode(response{OK: true})
+		case OpLinkStatus:
+			if resources.active != nil {
+				if err := winvpn.LinkError(); err != nil {
+					_ = enc.Encode(response{Error: err.Error()})
+					continue
+				}
+			}
+			_ = enc.Encode(response{OK: true})
 		case OpDNS:
 			if resources.active == nil {
 				_ = enc.Encode(response{OK: false, Error: "VPN is not running"})

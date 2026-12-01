@@ -18,4 +18,6 @@ func startEngine(config vpnconfig.Config, device string) error {
 	return tunengine.Start(engineConfig(config, device))
 }
 
+func LinkError() error { return tunengine.LinkError() }
+
 func stopEngine() error { return tunengine.Stop() }

@@ -76,8 +76,18 @@ func (c Config) normalized() (Config, error) {
 	return c, nil
 }
 
+// FlowRelay v1.0.0 predates the per-port idle policy.
+type udpIdlePolicy interface {
+	SetUDPIdleTimeout(port uint16, idle time.Duration) error
+}
+
 func (c Config) forwardingConfig() (flowrelay.Config, time.Duration, error) {
 	cfg := flowrelay.Config{RejectIPv6: c.RejectIPv6}
+	if policy, ok := any(&cfg).(udpIdlePolicy); ok {
+		if err := policy.SetUDPIdleTimeout(53, 15*time.Second); err != nil {
+			return cfg, 0, err
+		}
+	}
 	budget := DefaultProxyHandshakeTimeout
 	if d := c.DeferredTCP; d != nil {
 		budget = d.ProxyHandshakeTimeout
@@ -96,13 +106,14 @@ func (c Config) forwardingConfig() (flowrelay.Config, time.Duration, error) {
 			log.Printf("[FlowRelay UDP] %s -> %s", guest.RemoteAddr(), guest.LocalAddr())
 			return flowrelay.ForwardUDP(ctx, guest, out)
 		}
-		fallthrough
-	case "warn":
 		cfg.OnError = func(err error) {
 			if !errors.Is(err, net.ErrClosed) && !errors.Is(err, context.Canceled) {
 				log.Printf("[FlowRelay] %v", err)
 			}
 		}
+	case "warn":
+		warnings := &flowWarnings{window: 10 * time.Second, logf: log.Printf}
+		cfg.OnError = warnings.report
 	}
 	var err error
 	cfg.Outbound, err = socks5.NewWithTimeouts(c.Proxy, 0, budget)

@@ -19,6 +19,8 @@ var (
 type relaySession struct {
 	relay     *flowrelay.Session
 	handshake time.Duration
+	failure   <-chan error
+	linkErr   error // latched under controller.mu for the current named device
 }
 
 func startSession(config Config, open func(uint32) (device.Device, error)) (*relaySession, error) {
@@ -48,10 +50,41 @@ func startSession(config Config, open func(uint32) (device.Device, error)) (*rel
 		return nil, err
 	}
 	adopted = true
-	return &relaySession{relay: s, handshake: budget}, nil
+	session := &relaySession{relay: s, handshake: budget}
+	if source, ok := any(s).(interface{ LinkFailure() <-chan error }); ok {
+		session.failure = source.LinkFailure()
+	}
+	return session, nil
 }
 
 func (s *relaySession) Close() { s.relay.Close() }
+
+// LinkFailure reports an unexpected device stop. Older relay releases have no
+// health notification. Each borrowed-FD session owns its own channel.
+func (s *relaySession) LinkFailure() <-chan error {
+	return s.failure
+}
+
+// LinkError returns the first terminal failure of the active named device.
+func LinkError() error {
+	return shared.linkError()
+}
+
+func (c *controller) linkError() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.active
+	if s == nil {
+		return nil
+	}
+	if s.linkErr == nil {
+		select {
+		case s.linkErr = <-s.LinkFailure():
+		default:
+		}
+	}
+	return s.linkErr
+}
 
 type controller struct {
 	mu     sync.Mutex

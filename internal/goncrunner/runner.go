@@ -166,6 +166,7 @@ func (r *Runner) Start(parent context.Context, req Request, sink Sink, reportSin
 		source        *dynamicFileSource
 		vpnHelper     *vpnhelper.Client
 		stopVPNRoutes func()
+		checkLink     func()
 		protection    *vpnProtection
 		err           error
 	)
@@ -195,7 +196,7 @@ func (r *Runner) Start(parent context.Context, req Request, sink Sink, reportSin
 		}
 		session = vpnStart.session
 		vpnHelper = vpnStart.helper
-		stopVPNRoutes = vpnStart.stopRoutes
+		stopVPNRoutes, checkLink = vpnStart.stopRoutes, vpnStart.checkLink
 		protection = vpnStart.protection
 	default:
 		err = fmt.Errorf("unknown mode: %s", req.Mode)
@@ -230,7 +231,7 @@ func (r *Runner) Start(parent context.Context, req Request, sink Sink, reportSin
 		if protection != nil {
 			done = protection.released
 		}
-		go cb.vpnDetails.publishUntil(done)
+		go cb.vpnDetails.publishUntil(done, checkLink)
 	}
 
 	emit(sink, "status", "info", "gonc embedded session started")
@@ -333,9 +334,9 @@ func (r *Runner) waitForSession(parent context.Context, session runnerSession, c
 		p := r.protection
 		if p.captured.Load() {
 			r.mu.Unlock()
-			cb.vpnDetails.connectionFailure("Tunnel session ended; network capture remains active until VPN is stopped", true)
+			cb.vpnDetails.connectionFailure("Tunnel session ended; stop VPN to release its network configuration", true)
 			cb.vpnDetails.publish()
-			emit(sink, "status", "warn", "Tunnel session ended; disconnect protection remains active. Stop VPN to restore local access.")
+			emit(sink, "status", "warn", "Tunnel session ended. Stop VPN to release its network configuration.")
 			select {
 			case <-p.released:
 			case <-parent.Done():
@@ -486,6 +487,7 @@ type vpnClientStart struct {
 	session    runnerSession
 	helper     *vpnhelper.Client
 	stopRoutes func()
+	checkLink  func()
 }
 
 func vpnExtraArgs(req Request) string {
@@ -613,10 +615,43 @@ func startVPNClient(parent context.Context, req Request, cb *callback, sink Sink
 	if err != nil {
 		return failedVPNStart(helper, err)
 	}
-	var stopRoutes func()
+	var stopRoutes, checkLink func()
 	if !req.TunnelOnly {
 		ctx, cancel := context.WithCancel(parent)
 		routesDone := make(chan struct{})
+		// Protect the association between a health check and the TUN it
+		// observed; reconnects can stop and replace the helper's device.
+		var watchDevice bool
+		watchDone := session.Done()
+		if protection != nil {
+			watchDone = protection.released
+		}
+		checkLinkLocked := func(check func() error) {
+			if !watchDevice {
+				return
+			}
+			if err := check(); err != nil {
+				select {
+				case <-watchDone:
+					return
+				default:
+				}
+				watchDevice = false
+				cb.vpnEventMu.Lock()
+				defer cb.vpnEventMu.Unlock()
+				if cb.vpnDetails.linkFailed(err) {
+					cancel()
+					emit(sink, "status", "error", "System VPN link failed: "+err.Error())
+				}
+			}
+		}
+		checkLink = func() {
+			if !captureMu.TryLock() {
+				return
+			}
+			defer captureMu.Unlock()
+			checkLinkLocked(helper.PollLinkError)
+		}
 		stopRoutes = func() { cancel(); <-routesDone }
 		go func() {
 			defer close(routesDone)
@@ -634,12 +669,10 @@ func startVPNClient(parent context.Context, req Request, cb *callback, sink Sink
 			err := runVPNRouteLifecycle(ctx, session.Done(), lifecycle, vpnRouteActions{
 				protect: req.DisconnectProtection,
 				resume: func(s vpnTunnelSnapshot) error {
-					if runtime.GOOS != "linux" {
-						return nil
-					}
 					captureMu.Lock()
 					defer captureMu.Unlock()
-					if !lifecycle.current(s) {
+					checkLinkLocked(helper.LinkError)
+					if ctx.Err() != nil || runtime.GOOS != "linux" || !lifecycle.current(s) {
 						return nil
 					}
 					err := helper.ResumeProtectedRoutes(s.bypass)
@@ -665,29 +698,43 @@ func startVPNClient(parent context.Context, req Request, cb *callback, sink Sink
 				start: func(s vpnTunnelSnapshot, ipv6 bool) ([]string, error) {
 					captureMu.Lock()
 					defer captureMu.Unlock()
-					if !lifecycle.current(s) {
+					if ctx.Err() != nil || !lifecycle.current(s) {
 						return nil, fmt.Errorf("tunnel changed before route setup")
 					}
 					logDNSFallback(req.DNSServers, ipv6, sink)
 					dns, err := helper.StartWithTrace(configFor(s, ipv6), func(message string) {
 						emit(sink, "log", "info", message)
 					})
+					watchDevice = err == nil
 					if err == nil && protection != nil {
-						if runtime.GOOS == "linux" && lifecycle.current(s) {
-							err = helper.ResumeProtectedRoutes(s.bypass)
-							if err == nil {
-								cb.vpnDetails.linuxOutput(false, false)
-							}
-						}
 						protection.captured.Store(true)
+					}
+					checkLinkLocked(helper.LinkError)
+					if err == nil && ctx.Err() == nil && protection != nil && runtime.GOOS == "linux" && lifecycle.current(s) {
+						err = helper.ResumeProtectedRoutes(s.bypass)
+						if err == nil {
+							cb.vpnDetails.linuxOutput(false, false)
+						}
 					}
 					return dns, err
 				},
-				stop: helper.Stop,
+				stop: func() error {
+					captureMu.Lock()
+					defer captureMu.Unlock()
+					checkLinkLocked(helper.LinkError)
+					if ctx.Err() != nil {
+						return nil
+					}
+					err := helper.Stop()
+					if err == nil {
+						watchDevice = false
+					}
+					return err
+				},
 				applying: func(s vpnTunnelSnapshot, ipv6 bool) {
 					cb.vpnEventMu.Lock()
 					defer cb.vpnEventMu.Unlock()
-					if !lifecycle.current(s) {
+					if ctx.Err() != nil || !lifecycle.current(s) {
 						return
 					}
 					config := configFor(s, ipv6)
@@ -706,7 +753,7 @@ func startVPNClient(parent context.Context, req Request, cb *callback, sink Sink
 				applied: func(s vpnTunnelSnapshot, ipv6 bool, dns []string) {
 					cb.vpnEventMu.Lock()
 					defer cb.vpnEventMu.Unlock()
-					if !lifecycle.current(s) {
+					if ctx.Err() != nil || !lifecycle.current(s) {
 						return
 					}
 					config := configFor(s, ipv6)
@@ -715,6 +762,11 @@ func startVPNClient(parent context.Context, req Request, cb *callback, sink Sink
 					emit(sink, "status", "info", "System VPN started")
 				},
 				paused: func(status string, err error) {
+					cb.vpnEventMu.Lock()
+					defer cb.vpnEventMu.Unlock()
+					if ctx.Err() != nil {
+						return
+					}
 					if protection != nil && protection.captured.Load() {
 						cb.vpnDetails.routes("protected", nil, nil, nil)
 						cb.vpnDetails.publish()
@@ -735,7 +787,7 @@ func startVPNClient(parent context.Context, req Request, cb *callback, sink Sink
 					}
 				},
 			})
-			if err != nil {
+			if err != nil && ctx.Err() == nil {
 				if protection != nil && runtime.GOOS == "linux" {
 					sealErr := helper.SealOutput()
 					if sealErr == nil {
@@ -750,7 +802,7 @@ func startVPNClient(parent context.Context, req Request, cb *callback, sink Sink
 			}
 		}()
 	}
-	return &vpnClientStart{session: session, helper: helper, stopRoutes: stopRoutes, protection: protection}, nil
+	return &vpnClientStart{session: session, helper: helper, stopRoutes: stopRoutes, checkLink: checkLink, protection: protection}, nil
 }
 
 func systemVPNConfig(req Request, s vpnTunnelSnapshot, routes []string, ipv6Available bool) vpnconfig.Config {
