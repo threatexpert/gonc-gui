@@ -12,6 +12,10 @@ func StartTun2SocksWithPolicy(fd int, proxyURL string, deviceName string, mtu in
 	return fmt.Errorf("tun2socks is only supported on Android")
 }
 
+func StartTun2SocksWithBorrowedFd(fd int, proxyURL string, deviceName string, mtu int, logLevel string, deferredTCP bool, rejectIPv6 bool) error {
+	return StartTun2SocksWithPolicy(fd, proxyURL, deviceName, mtu, logLevel, deferredTCP, rejectIPv6)
+}
+
 func StopTun2Socks() {}
 
 func StopTun2SocksWithError() error { return nil }

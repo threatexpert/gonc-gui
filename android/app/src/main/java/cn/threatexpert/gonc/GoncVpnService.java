@@ -343,9 +343,7 @@ public final class GoncVpnService extends VpnService {
         };
     }
 
-    // The Java-owned descriptor remains open for the entire VPN lifetime. The
-    // engine receives a detached duplicate, preserving the existing fdsan-safe
-    // transfer convention and preventing a route gap during DNS reconfiguration.
+    // Keep the previous interface alive until the engine has started on the new TUN.
     private void installInterface(boolean captureIpv6, List<String> dns, String routes, int mtu, String endpoint, boolean rejectIpv6) throws Exception {
         synchronized (engineLock) {
             if (isStopRequested()) return;
@@ -385,17 +383,13 @@ public final class GoncVpnService extends VpnService {
                 else Mobilegonc.stopTun2Socks();
                 synchronized (lock) { tun2socksRunning = false; }
             }
-            int fd = -1;
-            try {
-                if (isStopRequested()) return;
-                fd = ParcelFileDescriptor.dup(tun.getFileDescriptor()).detachFd();
-                Mobilegonc.startTun2SocksWithPolicy(fd, endpoint, "tun0", mtu, "warn", true, rejectIpv6);
-                synchronized (lock) { tun2socksRunning = true; }
-                log("info", "tun2socks started; deferred TCP handshake enabled; local IPv6 rejection=" + rejectIpv6);
-                if (!isStopRequested() && !disconnectProtection) markConnected();
-            } finally {
-                closeDetachedFd(fd);
-            }
+            if (isStopRequested()) return;
+            // Go duplicates this borrowed fd synchronously. engineLock keeps the
+            // Java descriptor alive until the call returns.
+            Mobilegonc.startTun2SocksWithBorrowedFd(tun.getFd(), endpoint, "tun0", mtu, "warn", true, rejectIpv6);
+            synchronized (lock) { tun2socksRunning = true; }
+            log("info", "tun2socks started; deferred TCP handshake enabled; local IPv6 rejection=" + rejectIpv6);
+            if (!isStopRequested() && !disconnectProtection) markConnected();
         }
     }
 
@@ -587,16 +581,6 @@ public final class GoncVpnService extends VpnService {
         throw lastError == null
                 ? new IOException("Cannot find available local proxy port in " + AUTO_PORT_START + "-" + (AUTO_PORT_START + AUTO_PORT_COUNT - 1))
                 : lastError;
-    }
-
-    private void closeDetachedFd(int fd) {
-        if (fd < 0) {
-            return;
-        }
-        try {
-            ParcelFileDescriptor.adoptFd(fd).close();
-        } catch (Exception ignored) {
-        }
     }
 
     private void closeParcelQuietly(ParcelFileDescriptor descriptor) {
@@ -893,13 +877,15 @@ public final class GoncVpnService extends VpnService {
             mobilegonc.Session session;
             ParcelFileDescriptor tun;
             boolean stopTun2Socks;
-            synchronized (lock) {
-                session = goncSession;
-                goncSession = null;
-                tun = vpnInterface;
-                vpnInterface = null;
-                stopTun2Socks = tun2socksRunning;
-                tun2socksRunning = false;
+            synchronized (engineLock) {
+                synchronized (lock) {
+                    session = goncSession;
+                    goncSession = null;
+                    tun = vpnInterface;
+                    vpnInterface = null;
+                    stopTun2Socks = tun2socksRunning;
+                    tun2socksRunning = false;
+                }
             }
             try {
                 GoncCrashReporter.stage(this, "stop tun2socks");

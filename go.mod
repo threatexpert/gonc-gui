@@ -17,6 +17,7 @@ require (
 	golang.org/x/sys v0.49.0
 	golang.org/x/text v0.43.0
 	golang.zx2c4.com/wireguard v0.0.0-20261006164505-2631ce99a06f
+	gvisor.dev/gvisor v0.0.0-20261010064756-cd110d9dec04
 )
 
 require (
@@ -81,7 +82,6 @@ require (
 	golang.org/x/time v0.16.0 // indirect
 	golang.org/x/tools v0.52.0 // indirect
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
-	gvisor.dev/gvisor v0.0.0-20261010064756-cd110d9dec04 // indirect
 	rsc.io/qr v0.2.0 // indirect
 )
 

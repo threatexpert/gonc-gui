@@ -304,11 +304,14 @@ re-evaluates the probe result. These are application settings, not changes to
 the fork's default behavior.
 
 Android is separate: its checked-in `mobilegonc.aar` is not rebuilt by the
-desktop Go build or the GitHub APK job. The Android client calls
-`StartTun2SocksWithPolicy` in the Android Go binding to enable the same
-deferred-TCP settings and probe-dependent IPv6 rejection. A new tunnel-ready
-generation triggers another probe and an engine restart even when DNS is
-unchanged; in that case the existing VPN interface is retained. The original
+desktop Go build or the GitHub APK job. The Android client passes `ParcelFileDescriptor.getFd()` to
+`StartTun2SocksWithBorrowedFd` with the same deferred-TCP settings and
+probe-dependent IPv6 rejection. Java keeps the original descriptor open
+throughout the call. Go duplicates it synchronously and closes its own copy
+when startup fails or the engine stops. A new tunnel-ready generation triggers
+another probe and an engine restart. When DNS stays the same, Java reuses its
+original descriptor. When the interface is replaced or the VPN stops, Java
+closes the original. The original
 `StartTun2Socks` API remains available with both features disabled for older
 callers. Run the AAR update script before building the APK when the Android
 bindings or their Go dependencies change.
