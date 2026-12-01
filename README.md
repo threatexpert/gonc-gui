@@ -288,33 +288,29 @@ The desktop app is built with Wails and embeds the `gonetcat` Go engine.
 Android's `mobilegonc.aar` binds this repository's `android/mobilegonc` and
 `android/nearbygo` packages against the gonc version pinned in `go.mod`.
 
-### Desktop tun2socks dependency
+### VPN packet forwarding
 
-Desktop VPN and Android's `mobilegonc` wrapper share `internal/tunengine`.
-Platform adapters handle routes, DNS and Android FD ownership. The versioned
-`replace` in `go.mod` selects the `github.com/threatexpert/tun2socks` fork for
-both builds. Go 1.27.1 or newer is required. The local build scripts and GitHub
-desktop release workflow set `GOWORK=off`.
+The desktop VPN and Android's `mobilegonc` binding use the FlowRelay version
+pinned in `go.mod`. Both pass the SOCKS5 endpoint reported by gonc to
+`internal/tunengine`. Windows opens the TUN through Wintun. Android's
+`VpnService` keeps its original descriptor and lends it to FlowRelay, which
+duplicates it during startup and closes its copy on failure or shutdown.
 
-Every desktop build enables deferred TCP handshakes, a 30-second / 4096-entry
-failed-SYN cache, and a 30-second SOCKS5 handshake timeout after the fixed
-5-second proxy connection timeout. Local IPv6 TCP/UDP rejection is enabled
-only when IPv6 routes are configured and the exit probe fails; reconnecting
-re-evaluates the probe result. These are application settings, not changes to
-the fork's default behavior.
+For TCP, gonc-gui waits for the SOCKS5 CONNECT reply before acknowledging the
+guest's connection. Connecting to the proxy has a 5-second timeout, followed
+by a 21-second SOCKS5 handshake timeout. Failed SYNs are cached for 30 seconds
+with a 4096-entry limit. The app rejects IPv6 TCP and UDP locally when IPv6
+routes are configured and the exit probe fails. A tunnel reconnection triggers
+another probe.
 
-Android is separate: its checked-in `mobilegonc.aar` is not rebuilt by the
-desktop Go build or the GitHub APK job. The Android client passes `ParcelFileDescriptor.getFd()` to
-`StartTun2SocksWithBorrowedFd` with the same deferred-TCP settings and
-probe-dependent IPv6 rejection. Java keeps the original descriptor open
-throughout the call. Go duplicates it synchronously and closes its own copy
-when startup fails or the engine stops. A new tunnel-ready generation triggers
-another probe and an engine restart. When DNS stays the same, Java reuses its
-original descriptor. When the interface is replaced or the VPN stops, Java
-closes the original. The original
-`StartTun2Socks` API remains available with both features disabled for older
-callers. Run the AAR update script before building the APK when the Android
-bindings or their Go dependencies change.
+The Android VPN service calls `Mobilegonc.startFlowRelayWithBorrowedFd` with
+deferred TCP handshakes enabled and local IPv6 rejection set by the exit probe.
+In the Go binding, `StartFlowRelayWithPolicy` exposes the same two settings.
+The five-argument `StartFlowRelay` uses early TCP handshakes and leaves local
+IPv6 rejection disabled. External AAR clients must update their VPN method
+calls to the new FlowRelay names when upgrading. The APK build packages the
+checked-in `mobilegonc.aar`. Run the AAR update script when the bindings or
+their Go dependencies change.
 
 The project, local CLI and GitHub workflow use Wails v2.17.1. For a manual
 desktop build, set `GOWORK=off` and use `wails build` with the desired platform
@@ -398,7 +394,7 @@ gonc-gui/
   internal/httpdownload/    Desktop HTTP receive downloader
   internal/nearby/          Nearby discovery, pairing, and transfer protocol
   internal/nearbyapp/       Nearby service shared by desktop and Android
-  internal/tunengine/       Shared tun2socks engine for desktop and Android VPN
+  internal/tunengine/       FlowRelay adapter for desktop and Android VPN sessions
   android/                  Android app
   android/mobilegonc/       Go bindings for passphrase transfers and VPN
   android/nearbygo/         Go bindings for Android Nearby

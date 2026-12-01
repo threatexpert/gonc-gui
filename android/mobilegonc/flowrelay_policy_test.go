@@ -5,14 +5,14 @@ import (
 )
 
 // The gomobile-facing signatures remain available to existing/new APKs.
-var _ func(int, string, string, int, string) error = StartTun2Socks
-var _ func(int, string, string, int, string, bool, bool) error = StartTun2SocksWithPolicy
-var _ func(int, string, string, int, string, bool, bool) error = StartTun2SocksWithBorrowedFd
+var _ func(int, string, string, int, string) error = StartFlowRelay
+var _ func(int, string, string, int, string, bool, bool) error = StartFlowRelayWithPolicy
+var _ func(int, string, string, int, string, bool, bool) error = StartFlowRelayWithBorrowedFd
 
-func TestTun2SocksPolicyModes(t *testing.T) {
+func TestFlowRelayPolicyModes(t *testing.T) {
 	for _, deferred := range []bool{false, true} {
 		for _, reject := range []bool{false, true} {
-			key := tun2SocksConfig("fd://7", "socks5://127.0.0.1:1080", 1400, "warn", deferred, reject)
+			key := flowRelayConfig("fd://7", "socks5://127.0.0.1:1080", 1400, "warn", deferred, reject)
 			if key.Device != "fd://7" || key.Proxy != "socks5://127.0.0.1:1080" || key.MTU != 1400 || key.LogLevel != "warn" {
 				t.Fatalf("lost engine settings: %+v", key)
 			}
@@ -26,9 +26,9 @@ func TestTun2SocksPolicyModes(t *testing.T) {
 	}
 }
 
-func TestTun2SocksRecoveryDoesNotRetainRejection(t *testing.T) {
-	first := tun2SocksConfig("fd://7", "socks5://127.0.0.1:1080", 1400, "warn", true, true)
-	recovered := tun2SocksConfig("fd://8", "socks5://127.0.0.1:1080", 1400, "warn", true, false)
+func TestFlowRelayRecoveryDoesNotRetainRejection(t *testing.T) {
+	first := flowRelayConfig("fd://7", "socks5://127.0.0.1:1080", 1400, "warn", true, true)
+	recovered := flowRelayConfig("fd://8", "socks5://127.0.0.1:1080", 1400, "warn", true, false)
 	if !first.RejectIPv6 || recovered.RejectIPv6 || recovered.DeferredTCP == nil {
 		t.Fatal("reconnection mutated or retained the previous policy")
 	}

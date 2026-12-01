@@ -5,65 +5,104 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/netip"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/xjasonlyu/tun2socks/v2/engine"
-	M "github.com/xjasonlyu/tun2socks/v2/metadata"
-	"github.com/xjasonlyu/tun2socks/v2/proxy"
-	"github.com/xjasonlyu/tun2socks/v2/tunnel"
+	"github.com/threatexpert/flowrelay/device"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
-func TestUpdateProxyValidationAndLifecycle(t *testing.T) {
-	var current proxy.Proxy
-	c := controller{
-		insert: func(*engine.Key) {}, start: func() error { return nil }, stop: func() error { return nil },
-		setProxy: func(p proxy.Proxy) { current = p },
-	}
-	if err := c.UpdateProxy(testConfig().Proxy); !errors.Is(err, ErrNotRunning) {
+type guestNetwork struct {
+	guest           *stack.Stack
+	ingress, egress *channel.Endpoint
+	stopWire        context.CancelFunc
+	wire            sync.WaitGroup
+}
+
+func deliver(p *stack.PacketBuffer, to *channel.Endpoint) {
+	incoming := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: p.ToBuffer()})
+	to.InjectInbound(p.NetworkProtocolNumber, incoming)
+	incoming.DecRef()
+	p.DecRef()
+}
+
+func newGuest(t *testing.T, endpoint string) *guestNetwork {
+	t.Helper()
+	n := &guestNetwork{ingress: channel.New(256, 1500, ""), egress: channel.New(256, 1500, "")}
+	var err error
+	shared.open = func(string, uint32) (device.Device, error) { return testLink{n.egress}, nil }
+	err = Start(Config{Device: "tun://Gonc", Proxy: endpoint, DeferredTCP: &DeferredTCPConfig{}})
+
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Start(testConfig()); err != nil {
+	n.guest = stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol}})
+	if err := n.guest.CreateNIC(1, n.ingress); err != nil {
 		t.Fatal(err)
 	}
-	for _, address := range []string{"127.0.0.1:1080", "socks5://[::1]:1080", "socks5://user:p%40ss@localhost:1080"} {
-		previous := current
-		if err := c.UpdateProxy(address); err != nil {
-			t.Fatalf("%s: %v", address, err)
-		}
-		if current == nil || current == previous {
-			t.Fatal("new proxy not installed")
-		}
-	}
-	for _, address := range []string{"", "socks5://", "socks5://a", "socks5://a:0", "socks5://a:65536", "socks5://:1080", "socks5://a:abc", "http://a:80", "direct://", "socks5://a:80/path", "socks5://a:80?x=y", "socks5://a:80#x", "socks5://u:secret@a:invalid", "socks5://a%zz:80"} {
-		previous := current
-		if err := c.UpdateProxy(address); err == nil {
-			t.Fatalf("accepted %q", address)
-		}
-		if current != previous {
-			t.Fatal("invalid update changed proxy")
-		}
-	}
-	if err := c.Stop(); err != nil {
+	a := tcpip.AddrFrom4([4]byte{10, 0, 0, 2})
+	if err := n.guest.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: a.WithPrefix()}, stack.AddressProperties{}); err != nil {
 		t.Fatal(err)
 	}
-	previous := current
-	if err := c.UpdateProxy(testConfig().Proxy); !errors.Is(err, ErrNotRunning) || current != previous {
-		t.Fatal("update after stop", err)
+	n.guest.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
+	ctx, stop := context.WithCancel(context.Background())
+	n.stopWire = stop
+	pump := func(from, to *channel.Endpoint) {
+		for {
+			p := from.ReadContext(ctx)
+			if p == nil {
+				return
+			}
+			deliver(p, to)
+		}
 	}
-	c.start = func() error { return errors.New("start failed") }
-	if err := c.Start(testConfig()); err == nil {
-		t.Fatal("expected start failure")
+	n.wire.Go(func() { pump(n.ingress, n.egress) })
+	n.wire.Go(func() { pump(n.egress, n.ingress) })
+	t.Cleanup(func() { stop(); n.wire.Wait(); Stop(); n.guest.Close(); n.guest.Wait() })
+	return n
+}
+
+func (n *guestNetwork) dial(t *testing.T, stream bool) net.Conn {
+	t.Helper()
+	addr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{192, 0, 2, 3}), Port: 443}
+	if stream {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		c, err := gonet.DialContextTCP(ctx, n.guest, addr, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
 	}
-	if err := c.UpdateProxy(testConfig().Proxy); !errors.Is(err, ErrNotRunning) {
-		t.Fatal("update after failed start", err)
+	c, err := gonet.DialUDP(n.guest, nil, &addr, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+func marker(t *testing.T, c net.Conn, want byte) {
+	t.Helper()
+	c.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c.Write([]byte{0}); err != nil {
+		t.Fatal(err)
+	}
+	var b [1]byte
+	if _, err := io.ReadFull(c, b[:]); err != nil || b[0] != want {
+		t.Fatalf("proxy marker %q, want %q (err=%v)", b[0], want, err)
 	}
 }
 
-// Each fixture returns its own marker through TCP CONNECT and UDP ASSOCIATE,
-// allowing the test to distinguish endpoints without inspecting proxy fields.
 func socksEndpoint(t *testing.T, marker byte) string {
 	t.Helper()
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -168,108 +207,30 @@ func socksEndpoint(t *testing.T, marker byte) string {
 
 func TestUpdateProxySwitchesTCPAndUDPWithoutRestart(t *testing.T) {
 	a, b := socksEndpoint(t, 'A'), socksEndpoint(t, 'B')
-	tun := tunnel.New(nil, nil)
-	restore := tunnel.ReplaceGlobal(tun)
-	defer restore()
-	// Exercise the public UpdateProxy entry point with the real SetProxy hook;
-	// engine lifecycle hooks are replaced so this test requires no TUN privileges.
-	oldInsert, oldStart, oldStop := shared.insert, shared.start, shared.stop
-	starts, stops, inserts := 0, 0, 0
-	shared.insert = func(*engine.Key) { inserts++ }
-	shared.start = func() error { starts++; return nil }
-	shared.stop = func() error { stops++; return nil }
-	t.Cleanup(func() {
-		Stop()
-		shared.insert, shared.start, shared.stop = oldInsert, oldStart, oldStop
-	})
-	if err := Start(testConfig()); err != nil {
-		t.Fatal(err)
+	orig := shared.open
+	t.Cleanup(func() { shared.open = orig })
+	n := newGuest(t, a)
+	if !errors.Is(Start(Config{}), ErrAlreadyRunning) {
+		t.Fatal("duplicate start")
 	}
-	if err := UpdateProxy(a); err != nil {
-		t.Fatal(err)
-	}
-	metadata := &M.Metadata{Network: M.TCP, DstIP: netip.MustParseAddr("192.0.2.1"), DstPort: 80}
-	dialTCP := func() net.Conn {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		conn, err := tun.Proxy().DialContext(ctx, metadata)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { conn.Close() })
-		return conn
-	}
-	dialUDP := func() net.PacketConn {
-		conn, err := tun.Proxy().DialUDP(&M.Metadata{Network: M.UDP, DstIP: metadata.DstIP, DstPort: metadata.DstPort})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { conn.Close() })
-		return conn
-	}
-	checkTCP := func(c net.Conn, want byte) {
-		t.Helper()
-		c.SetDeadline(time.Now().Add(time.Second))
-		if _, err := c.Write([]byte{'?'}); err != nil {
-			t.Fatal(err)
-		}
-		var got [1]byte
-		if _, err := io.ReadFull(c, got[:]); err != nil || got[0] != want {
-			t.Fatalf("TCP: %q %v, want %c", got, err, want)
-		}
-	}
-	checkUDP := func(c net.PacketConn, want byte) {
-		t.Helper()
-		c.SetDeadline(time.Now().Add(time.Second))
-		if _, err := c.WriteTo([]byte{'?'}, &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 80}); err != nil {
-			t.Fatal(err)
-		}
-		var got [64]byte
-		n, _, err := c.ReadFrom(got[:])
-		if err != nil || n != 1 || got[0] != want {
-			t.Fatalf("UDP: %q %v, want %c", got[:n], err, want)
-		}
-	}
-	oldTCP, oldUDP := dialTCP(), dialUDP()
-	checkTCP(oldTCP, 'A')
-	checkUDP(oldUDP, 'A')
+	oldTCP, oldUDP := n.dial(t, true), n.dial(t, false)
+	marker(t, oldTCP, 'A')
+	marker(t, oldUDP, 'A')
 	if err := UpdateProxy(b); err != nil {
 		t.Fatal(err)
 	}
-	checkTCP(dialTCP(), 'B')
-	checkUDP(dialUDP(), 'B')
-	checkTCP(oldTCP, 'A')
-	checkUDP(oldUDP, 'A')
+	marker(t, n.dial(t, true), 'B')
+	marker(t, n.dial(t, false), 'B')
+	marker(t, oldTCP, 'A')
+	marker(t, oldUDP, 'A')
 	if err := UpdateProxy("socks5://bad:0"); err == nil {
-		t.Fatal("accepted invalid endpoint")
+		t.Fatal("accepted invalid address")
 	}
-	checkTCP(dialTCP(), 'B')
-	checkUDP(dialUDP(), 'B')
-	if starts != 1 || inserts != 1 || stops != 0 {
-		t.Fatalf("update restarted engine: %d starts, %d inserts, %d stops", starts, inserts, stops)
-	}
-}
-
-func TestUpdateProxySerializesWithStop(t *testing.T) {
-	entered, release := make(chan struct{}), make(chan struct{})
-	c := controller{running: true, setProxy: func(proxy.Proxy) { close(entered); <-release }, stop: func() error { return nil }}
-	updated, stopped := make(chan error, 1), make(chan error, 1)
-	go func() { updated <- c.UpdateProxy(testConfig().Proxy) }()
-	<-entered
-	go func() { stopped <- c.Stop() }()
-	select {
-	case <-stopped:
-		t.Fatal("Stop ran during update")
-	default:
-	}
-	close(release)
-	if err := <-updated; err != nil {
-		t.Fatal(err)
-	}
-	if err := <-stopped; err != nil {
-		t.Fatal(err)
-	}
-	if err := c.UpdateProxy(testConfig().Proxy); !errors.Is(err, ErrNotRunning) {
-		t.Fatal(err)
+	marker(t, n.dial(t, true), 'B')
+	marker(t, n.dial(t, false), 'B')
+	Stop()
+	Stop()
+	if !errors.Is(UpdateProxy(a), ErrNotRunning) {
+		t.Fatal("accepted update after stop")
 	}
 }

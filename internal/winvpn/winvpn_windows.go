@@ -93,7 +93,7 @@ func StartWithTrace(config vpnconfig.Config, trace func(string)) (*Session, erro
 	if err := startEngine(config, "tun://"+interfaceName); err != nil {
 		return nil, errors.Join(err, session.Stop())
 	}
-	traceVPNStep(trace, "start tun2socks engine", step)
+	traceVPNStep(trace, "start FlowRelay", step)
 	if err := session.configure(trace); err != nil {
 		_ = session.Stop()
 		return nil, err

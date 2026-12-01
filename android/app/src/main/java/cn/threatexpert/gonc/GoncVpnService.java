@@ -54,7 +54,7 @@ public final class GoncVpnService extends VpnService {
     private ParcelFileDescriptor vpnInterface;
     private mobilegonc.Session goncSession;
     private Runnable releaseMulticast;
-    private boolean tun2socksRunning;
+    private boolean flowRelayRunning;
     private boolean stopRequested;
     private boolean stopWorkerRunning;
     private volatile String lastGoncMessage = "";
@@ -107,7 +107,7 @@ public final class GoncVpnService extends VpnService {
     private void startVpn(String password, boolean useUdp, boolean p2pWithLan, String dnsServers, String routeCidrs, String linkConfig, int mtu, String extraArgs, boolean tunnelOnly, boolean protection, String reconnectDns, boolean confirmed) {
         boolean enableIpv6 = VpnRoutePolicy.hasIpv6(routeCidrs);
         synchronized (lock) {
-            if (goncSession != null || vpnInterface != null || tun2socksRunning || vpnWorker != null || stopWorkerRunning) {
+            if (goncSession != null || vpnInterface != null || flowRelayRunning || vpnWorker != null || stopWorkerRunning) {
                 log("warn", "VPN is already running");
                 return;
             }
@@ -166,7 +166,7 @@ public final class GoncVpnService extends VpnService {
                     }
                 }
                 if (stopSessionNow) {
-                    GoncCrashReporter.stage(this, "stop gonc tunnel before tun2socks");
+                    GoncCrashReporter.stage(this, "stop gonc tunnel before FlowRelay");
                     try {
                         session.stop();
                     } catch (Throwable error) {
@@ -177,7 +177,7 @@ public final class GoncVpnService extends VpnService {
                 }
 
                 if (tunnelOnly) {
-                    // No system VPN interface / tun2socks: the SOCKS5 tunnel is the whole
+                    // No system VPN interface / FlowRelay: the SOCKS5 tunnel is the whole
                     // job. SOCKS5 readiness is the point where the tunnel is usable.
                     GoncVpnState.setPeerIpv6("-");
                     return;
@@ -259,10 +259,10 @@ public final class GoncVpnService extends VpnService {
                         if (isStopRequested() || attempt.lost()) continue;
                         if (!hasCapture()) {
                             installInterface(captureIpv6, activeDns, routes, mtu, endpoint, rejectIpv6);
-                        } else if (!tun2socksRunning) {
+                        } else if (!flowRelayRunning) {
                             restartEngine(endpoint, mtu, rejectIpv6);
                         } else if (!endpoint.equals(activeEndpoint)) {
-                            Mobilegonc.updateTun2SocksProxy(endpoint);
+                            Mobilegonc.updateFlowRelayProxy(endpoint);
                             log("info", "Updated SOCKS5 endpoint without restarting TUN");
                         }
                         activeEndpoint = endpoint;
@@ -375,20 +375,20 @@ public final class GoncVpnService extends VpnService {
             boolean wasRunning;
             synchronized (lock) {
                 tun = vpnInterface;
-                wasRunning = tun2socksRunning;
+                wasRunning = flowRelayRunning;
             }
             if (tun == null) throw new IllegalStateException("VPN interface is not available");
             if (wasRunning) {
-                if (disconnectProtection) Mobilegonc.stopTun2SocksWithError();
-                else Mobilegonc.stopTun2Socks();
-                synchronized (lock) { tun2socksRunning = false; }
+                if (disconnectProtection) Mobilegonc.stopFlowRelayWithError();
+                else Mobilegonc.stopFlowRelay();
+                synchronized (lock) { flowRelayRunning = false; }
             }
             if (isStopRequested()) return;
             // Go duplicates this borrowed fd synchronously. engineLock keeps the
             // Java descriptor alive until the call returns.
-            Mobilegonc.startTun2SocksWithBorrowedFd(tun.getFd(), endpoint, "tun0", mtu, "warn", true, rejectIpv6);
-            synchronized (lock) { tun2socksRunning = true; }
-            log("info", "tun2socks started; deferred TCP handshake enabled; local IPv6 rejection=" + rejectIpv6);
+            Mobilegonc.startFlowRelayWithBorrowedFd(tun.getFd(), endpoint, "tun0", mtu, "warn", true, rejectIpv6);
+            synchronized (lock) { flowRelayRunning = true; }
+            log("info", "FlowRelay started with deferred TCP handshakes and local IPv6 rejection=" + rejectIpv6);
             if (!isStopRequested() && !disconnectProtection) markConnected();
         }
     }
@@ -475,7 +475,7 @@ public final class GoncVpnService extends VpnService {
 
     /**
      * Turn the user's link config into the string gonc's -link expects. Android keeps
-     * a stable local port for the lifetime of the VPN because tun2socks is started once.
+     * a stable local port across FlowRelay restarts on the same VPN interface.
      */
     private String resolveLinkConfig(String linkConfig) throws IOException {
         String clean = linkConfig == null ? "" : linkConfig.trim();
@@ -502,14 +502,14 @@ public final class GoncVpnService extends VpnService {
     }
 
     /**
-     * Best-effort local SOCKS5 endpoint ("host:port" tun2socks dials) derived from
+     * Best-effort local SOCKS5 endpoint ("host:port" FlowRelay dials) derived from
      * the LEFT side of a gonc -link config "L;R" (',' is an alias for ';'). The left
      * side is gonc's local listener. Mirrors gonc's normalizeLinkConf/parseLinkConfig:
      * <ul>
      *   <li>a bare port ("3081") means {@code x://0.0.0.0:3081}, reached via loopback;</li>
      *   <li>an explicit scheme/host (x://, x+tls://, f://, optional user@ and ?query)
      *       is taken as-is, with a 0.0.0.0 / empty bind address mapped to 127.0.0.1
-     *       since that is what tun2socks must connect to.</li>
+     *       since that is what FlowRelay must connect to.</li>
      * </ul>
      */
     private static String socks5AddressFromLink(String link) {
@@ -546,7 +546,7 @@ public final class GoncVpnService extends VpnService {
             left = left.substring(at + 1);
         }
         left = left.trim();
-        // A 0.0.0.0 / empty bind host is reached on the loopback by tun2socks.
+        // A 0.0.0.0 / empty bind host is reached on the loopback by FlowRelay.
         if (left.startsWith("0.0.0.0:")) {
             return "127.0.0.1:" + left.substring("0.0.0.0:".length());
         }
@@ -745,7 +745,7 @@ public final class GoncVpnService extends VpnService {
     }
 
     private boolean hasActiveResourcesLocked() {
-        return vpnInterface != null || goncSession != null || tun2socksRunning || vpnWorker != null;
+        return vpnInterface != null || goncSession != null || flowRelayRunning || vpnWorker != null;
     }
 
     /**
@@ -876,26 +876,26 @@ public final class GoncVpnService extends VpnService {
             }
             mobilegonc.Session session;
             ParcelFileDescriptor tun;
-            boolean stopTun2Socks;
+            boolean stopFlowRelay;
             synchronized (engineLock) {
                 synchronized (lock) {
                     session = goncSession;
                     goncSession = null;
                     tun = vpnInterface;
                     vpnInterface = null;
-                    stopTun2Socks = tun2socksRunning;
-                    tun2socksRunning = false;
+                    stopFlowRelay = flowRelayRunning;
+                    flowRelayRunning = false;
                 }
             }
             try {
-                GoncCrashReporter.stage(this, "stop tun2socks");
-                if (stopTun2Socks) {
-                    Mobilegonc.stopTun2Socks();
-                    log("info", "tun2socks stopped");
+                GoncCrashReporter.stage(this, "stop FlowRelay");
+                if (stopFlowRelay) {
+                    Mobilegonc.stopFlowRelay();
+                    log("info", "FlowRelay stopped");
                 }
             } catch (Throwable error) {
-                GoncCrashReporter.recordNonFatal(this, "Error stopping tun2socks", error);
-                log("error", "Error stopping tun2socks: " + (error.getMessage() == null ? error.toString() : error.getMessage()));
+                GoncCrashReporter.recordNonFatal(this, "Error stopping FlowRelay", error);
+                log("error", "Error stopping FlowRelay: " + (error.getMessage() == null ? error.toString() : error.getMessage()));
             }
             try {
                 GoncCrashReporter.stage(this, "stop gonc tunnel");
@@ -943,12 +943,12 @@ public final class GoncVpnService extends VpnService {
             }
             synchronized (engineLock) {
                 try {
-                    Mobilegonc.stopTun2SocksWithError();
-                    synchronized (lock) { tun2socksRunning = false; }
-                } catch (Exception error) { failures.append("tun2socks: ").append(error).append("\n"); }
+                    Mobilegonc.stopFlowRelayWithError();
+                    synchronized (lock) { flowRelayRunning = false; }
+                } catch (Exception error) { failures.append("FlowRelay: ").append(error).append("\n"); }
                 // Retain Java's fd if the engine failed to stop; its duplicated fd
                 // may still be alive, so reporting full cleanup would be misleading.
-                if (!tun2socksRunning) {
+                if (!flowRelayRunning) {
                     ParcelFileDescriptor tun;
                     synchronized (lock) { tun = vpnInterface; }
                     if (tun != null) {

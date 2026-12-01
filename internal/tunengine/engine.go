@@ -1,71 +1,94 @@
 package tunengine
 
 import (
+	"context"
 	"errors"
+	"strings"
 	"sync"
+	"time"
 
-	"github.com/xjasonlyu/tun2socks/v2/engine"
-	"github.com/xjasonlyu/tun2socks/v2/proxy"
-	"github.com/xjasonlyu/tun2socks/v2/tunnel"
+	"github.com/threatexpert/flowrelay"
+	"github.com/threatexpert/flowrelay/device"
 )
 
-// ErrAlreadyRunning protects the single engine in this process. Stop before
-// restarting with a different policy (except UpdateProxy). This API does not
-// support multiple TUNs.
-var ErrAlreadyRunning = errors.New("tunengine: engine is already running")
+var (
+	ErrAlreadyRunning = errors.New("tunengine: engine is already running")
+	ErrNotRunning     = errors.New("tunengine: engine is not running")
+)
 
-// ErrNotRunning indicates that UpdateProxy was called without a running engine.
-var ErrNotRunning = errors.New("tunengine: engine is not running")
+type relaySession struct {
+	relay     *flowrelay.Session
+	handshake time.Duration
+}
+
+func startSession(config Config, open func(uint32) (device.Device, error)) (*relaySession, error) {
+	config, err := config.normalized()
+	if err != nil {
+		return nil, err
+	}
+	cfg, budget, err := config.forwardingConfig()
+	if err != nil {
+		return nil, err
+	}
+	link, err := open(uint32(config.MTU))
+	if err != nil {
+		return nil, err
+	}
+	cfg.Link = link
+	// The opener owns the link until Start succeeds, including if a device
+	// or protocol callback panics during initialization.
+	adopted := false
+	defer func() {
+		if !adopted {
+			link.Close()
+		}
+	}()
+	s, err := flowrelay.Start(context.Background(), cfg)
+	if err != nil {
+		return nil, err
+	}
+	adopted = true
+	return &relaySession{relay: s, handshake: budget}, nil
+}
+
+func (s *relaySession) Close() { s.relay.Close() }
 
 type controller struct {
-	mu       sync.Mutex
-	running  bool
-	insert   func(*engine.Key)
-	start    func() error
-	stop     func() error
-	setProxy func(proxy.Proxy)
+	mu     sync.Mutex
+	active *relaySession
+	open   func(string, uint32) (device.Device, error)
 }
 
-var shared = controller{
-	insert: engine.Insert, start: engine.Start, stop: engine.Stop,
-	setProxy: func(p proxy.Proxy) { tunnel.T().SetProxy(p) },
-}
+var shared = controller{open: device.Open}
 
-// Start installs the config and starts the engine under one lock. OS-specific
-// setup and rollback remain the caller's responsibility, including FD ownership
-// on errors. Start errors are returned unchanged. The upstream engine can be
-// partially initialized on failure; callers using engine-owned devices should
-// call Stop during rollback, as they would when using the engine directly.
+// Start starts the process-wide named TUN. Stop before applying a new policy.
 func Start(config Config) error { return shared.Start(config) }
 
-// Stop serializes shutdown with Start and forwards shutdown errors. It also
-// calls the underlying idempotent stop after a failed start, for partial cleanup.
-func Stop() error { return shared.Stop() }
-
 func (c *controller) Start(config Config) error {
-	key, err := config.key()
-	if err != nil {
-		return err
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.running {
+	if c.active != nil {
 		return ErrAlreadyRunning
 	}
-	c.insert(key)
-	if err := c.start(); err != nil {
-		return err
+	if strings.TrimSpace(config.Device) == "" {
+		return errors.New("tunengine: device is required")
 	}
-	c.running = true
-	return nil
+	s, err := startSession(config, func(mtu uint32) (device.Device, error) { return c.open(config.Device, mtu) })
+	if err == nil {
+		c.active = s
+	}
+	return err
 }
+
+// Stop waits for device I/O and flows to finish; repeated calls are safe.
+func Stop() error { return shared.Stop() }
 
 func (c *controller) Stop() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := c.stop(); err != nil {
-		return err
+	if c.active != nil {
+		c.active.Close()
+		c.active = nil
 	}
-	c.running = false
 	return nil
 }

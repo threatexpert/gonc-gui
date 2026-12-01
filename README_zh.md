@@ -256,6 +256,14 @@ Android 可能会限制长时间运行的后台任务。请允许 Gonc 忽略电
 `mobilegonc.aar` 由本仓库的 `android/mobilegonc` 和 `android/nearbygo`
 通过 gomobile 生成，使用 `go.mod` 锁定的 gonc 版本。
 
+桌面端和 Android VPN 都使用 `go.mod` 固定的 FlowRelay 版本，把 TUN 流量交给
+gonc 报告的本地 SOCKS5 端点。Windows 使用 Wintun。Android 由 Java 持有原始
+TUN 描述符，FlowRelay 在启动时同步复制它，并在启动失败或停止时关闭自己的副本。
+VPN 服务调用 `Mobilegonc.startFlowRelayWithBorrowedFd`，启用延迟 TCP 握手，
+并根据出口探测结果决定是否在本地拒绝 IPv6。Go 绑定的 `StartFlowRelayWithPolicy`
+也接受这两个选项。五参数入口 `StartFlowRelay` 会先完成本地 TCP 握手，关闭本地
+IPv6 拒绝策略。外部 AAR 客户端升级时，需要把 VPN 方法调用改为新的 FlowRelay 名称。
+
 gonc-gui 的所有构建（桌面端和 Android）都使用 `gonc_noexec` 构建标签。它把
 gonc 的 Shell 服务端（`:sh`、`-shellagent`）、Shell 客户端（`-shell`）、
 终端原始模式（`-pty`）、外部命令执行（`-e`）和守护进程模式（`-daemon`）
@@ -324,7 +332,7 @@ gonc-gui/
   internal/httpdownload/    桌面端 HTTP 接收下载器
   internal/nearby/          附近设备发现、配对和传输协议
   internal/nearbyapp/       桌面与 Android 共用的附近设备服务
-  internal/tunengine/       桌面与 Android VPN 共用的 tun2socks 引擎
+  internal/tunengine/       桌面与 Android VPN 共用的 FlowRelay 适配层
   android/                  Android 应用
   android/mobilegonc/       口令传输和 VPN 的 Go 绑定
   android/nearbygo/         Android 附近设备功能的 Go 绑定

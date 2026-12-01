@@ -1,31 +1,35 @@
-// Package tunengine wraps the process-wide tun2socks engine for desktop and
-// mobile callers. It does not configure OS routes, DNS, permissions or FD tags.
+// Package tunengine manages gonc's embedded FlowRelay forwarding sessions.
+// Platform packages own the system routes, DNS and VPN permission lifecycle.
 package tunengine
 
 import (
+	"context"
 	"errors"
+	"log"
+	"net"
 	"strings"
 	"time"
 
-	"github.com/xjasonlyu/tun2socks/v2/engine"
+	"github.com/threatexpert/flowrelay"
+	"github.com/threatexpert/flowrelay/core"
+	"github.com/threatexpert/flowrelay/core/adapter"
+	"github.com/threatexpert/flowrelay/socks5"
 )
 
 const (
-	DefaultProxyHandshakeTimeout = 21 * time.Second
+	DefaultProxyHandshakeTimeout = socks5.DefaultHandshakeTimeout
 	DefaultFailureCacheTTL       = 30 * time.Second
 	DefaultFailureCacheCapacity  = 4096
 )
 
-// DeferredTCPConfig enables remote-first TCP handshakes. Zero fields use the
-// shared defaults. Connecting to the proxy itself retains the fixed 5s timeout.
+// DeferredTCPConfig enables remote-first TCP handshakes. Zero values select
+// the shared defaults. Connecting to the proxy has a separate five-second limit.
 type DeferredTCPConfig struct {
 	ProxyHandshakeTimeout time.Duration
 	FailureCacheTTL       time.Duration
 	FailureCacheCapacity  int
 }
 
-// Config is independent of tun2socks's public types. A nil DeferredTCP keeps
-// legacy TCP behavior. RejectIPv6 independently rejects captured IPv6 TCP/UDP.
 type Config struct {
 	Device      string
 	Proxy       string
@@ -35,24 +39,28 @@ type Config struct {
 	RejectIPv6  bool
 }
 
-func (c Config) key() (*engine.Key, error) {
-	if strings.TrimSpace(c.Device) == "" || strings.TrimSpace(c.Proxy) == "" {
-		return nil, errors.New("tunengine: device and proxy are required")
+func (c Config) normalized() (Config, error) {
+	if strings.TrimSpace(c.Proxy) == "" {
+		return c, errors.New("tunengine: proxy is required")
 	}
-	if c.MTU < 0 {
-		return nil, errors.New("tunengine: MTU must not be negative")
+	if c.MTU < 0 || c.MTU > 65535 {
+		return c, errors.New("tunengine: MTU must be between 0 and 65535")
 	}
 	if c.MTU == 0 {
 		c.MTU = 1400
 	}
-	if strings.TrimSpace(c.LogLevel) == "" {
+	c.LogLevel = strings.ToLower(strings.TrimSpace(c.LogLevel))
+	switch c.LogLevel {
+	case "":
 		c.LogLevel = "warn"
+	case "debug", "info", "warn", "error", "dpanic", "panic", "fatal", "silent":
+	default:
+		return c, errors.New("tunengine: invalid log level")
 	}
-	k := &engine.Key{Device: c.Device, Proxy: c.Proxy, MTU: c.MTU, LogLevel: c.LogLevel, RejectIPv6: c.RejectIPv6}
 	if c.DeferredTCP != nil {
-		d := *c.DeferredTCP // Never change the caller's config.
+		d := *c.DeferredTCP
 		if d.ProxyHandshakeTimeout < 0 || d.FailureCacheTTL < 0 || d.FailureCacheCapacity < 0 {
-			return nil, errors.New("tunengine: deferred TCP settings must not be negative")
+			return c, errors.New("tunengine: deferred TCP settings must not be negative")
 		}
 		if d.ProxyHandshakeTimeout == 0 {
 			d.ProxyHandshakeTimeout = DefaultProxyHandshakeTimeout
@@ -63,10 +71,40 @@ func (c Config) key() (*engine.Key, error) {
 		if d.FailureCacheCapacity == 0 {
 			d.FailureCacheCapacity = DefaultFailureCacheCapacity
 		}
-		k.TCPDeferredHandshake = true
-		k.TCPProxyHandshakeTimeout = d.ProxyHandshakeTimeout
-		k.TCPFailureCacheTTL = d.FailureCacheTTL
-		k.TCPFailureCacheCapacity = d.FailureCacheCapacity
+		c.DeferredTCP = &d
 	}
-	return k, nil
+	return c, nil
+}
+
+func (c Config) forwardingConfig() (flowrelay.Config, time.Duration, error) {
+	cfg := flowrelay.Config{RejectIPv6: c.RejectIPv6}
+	budget := DefaultProxyHandshakeTimeout
+	if d := c.DeferredTCP; d != nil {
+		budget = d.ProxyHandshakeTimeout
+		cfg.DeferredTCP = &core.DeferredTCPConfig{FailureCacheTTL: d.FailureCacheTTL, FailureCacheCapacity: d.FailureCacheCapacity}
+	} else {
+		// The legacy mobile binding explicitly requests an early handshake.
+		cfg.DeferredTCP = &core.DeferredTCPConfig{Disabled: true}
+	}
+	switch c.LogLevel {
+	case "debug", "info":
+		cfg.ServeTCP = func(ctx context.Context, guest adapter.TCPConn, remote net.Conn) error {
+			log.Printf("[FlowRelay TCP] %s -> %s", guest.RemoteAddr(), guest.LocalAddr())
+			return flowrelay.RelayTCP(ctx, guest, remote)
+		}
+		cfg.ServeUDP = func(ctx context.Context, guest adapter.UDPConn, out flowrelay.Outbound) error {
+			log.Printf("[FlowRelay UDP] %s -> %s", guest.RemoteAddr(), guest.LocalAddr())
+			return flowrelay.ForwardUDP(ctx, guest, out)
+		}
+		fallthrough
+	case "warn":
+		cfg.OnError = func(err error) {
+			if !errors.Is(err, net.ErrClosed) && !errors.Is(err, context.Canceled) {
+				log.Printf("[FlowRelay] %v", err)
+			}
+		}
+	}
+	var err error
+	cfg.Outbound, err = socks5.NewWithTimeouts(c.Proxy, 0, budget)
+	return cfg, budget, err
 }

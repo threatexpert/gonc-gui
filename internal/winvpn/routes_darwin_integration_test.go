@@ -143,7 +143,7 @@ func TestDarwinLANBypassLifecycle(t *testing.T) {
 
 // Explicitly opt-in: creates a NEW kernel-assigned utun and a single random
 // documentation-prefix host route. Never changes global routes or system DNS,
-// and never opens/reconfigures an existing VPN interface or tun2socks engine.
+// and leaves the existing VPN interfaces and forwarding engine untouched.
 func TestDarwinIsolatedIPv6HostRoute(t *testing.T) {
 	if os.Getenv("GONC_TEST_ISOLATED_UTUN") != "1" {
 		t.Skip("set GONC_TEST_ISOLATED_UTUN=1 to opt in")

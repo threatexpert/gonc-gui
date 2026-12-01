@@ -1,127 +1,118 @@
 package tunengine
 
 import (
+	"context"
 	"errors"
+	"io"
+	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/xjasonlyu/tun2socks/v2/engine"
+	"github.com/threatexpert/flowrelay/device"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-func testConfig() Config {
-	return Config{Device: "tun://test", Proxy: "socks5://127.0.0.1:1080"}
+type testLink struct{ *channel.Endpoint }
+
+func (testLink) Name() string { return "gonc-test" }
+func memoryDevice(_ string, mtu uint32) (device.Device, error) {
+	return testLink{channel.New(16, mtu, "")}, nil
 }
+
+func testConfig() Config { return Config{Device: "tun://test", Proxy: "socks5://127.0.0.1:1080"} }
 
 func TestConfigModesAndDefaults(t *testing.T) {
 	for _, deferred := range []bool{false, true} {
 		for _, reject := range []bool{false, true} {
-			cfg := testConfig()
-			cfg.RejectIPv6 = reject
+			raw := testConfig()
+			raw.RejectIPv6 = reject
 			if deferred {
-				cfg.DeferredTCP = &DeferredTCPConfig{}
+				raw.DeferredTCP = &DeferredTCPConfig{}
 			}
-			key, err := cfg.key()
+			c, err := raw.normalized()
 			if err != nil {
 				t.Fatal(err)
 			}
-			if key.TCPDeferredHandshake != deferred || key.RejectIPv6 != reject || key.Device != cfg.Device || key.Proxy != cfg.Proxy || key.MTU != 1400 || key.LogLevel != "warn" {
-				t.Fatalf("wrong configuration: %+v", key)
+			cfg, budget, err := c.forwardingConfig()
+			if err != nil {
+				t.Fatal(err)
 			}
-			if deferred {
-				if key.TCPProxyHandshakeTimeout != 21*time.Second || key.TCPFailureCacheTTL != 30*time.Second || key.TCPFailureCacheCapacity != 4096 {
-					t.Fatalf("wrong defaults: %+v", key)
-				}
-				if *cfg.DeferredTCP != (DeferredTCPConfig{}) {
-					t.Fatal("mutated caller config")
-				}
-			} else if key.TCPProxyHandshakeTimeout != 0 || key.TCPFailureCacheTTL != 0 || key.TCPFailureCacheCapacity != 0 {
-				t.Fatal("legacy policy changed")
+			if cfg.DeferredTCP == nil || cfg.DeferredTCP.Disabled == deferred || cfg.RejectIPv6 != reject || budget != 21*time.Second || c.Device != raw.Device || c.Proxy != raw.Proxy || c.MTU != 1400 || c.LogLevel != "warn" || cfg.OnError == nil {
+				t.Fatalf("wrong settings: %+v / %+v, handshake %v", c, cfg, budget)
+			}
+			if deferred && (cfg.DeferredTCP.FailureCacheTTL != 30*time.Second || cfg.DeferredTCP.FailureCacheCapacity != 4096 || *raw.DeferredTCP != (DeferredTCPConfig{})) {
+				t.Fatalf("invalid defaults or caller's config modified: %+v", cfg.DeferredTCP)
 			}
 		}
 	}
 }
 
 func TestCustomAndInvalidConfig(t *testing.T) {
-	cfg := testConfig()
-	cfg.MTU, cfg.LogLevel = 1500, "debug"
-	cfg.DeferredTCP = &DeferredTCPConfig{time.Minute, 10 * time.Second, 128}
-	key, err := cfg.key()
+	raw := testConfig()
+	raw.MTU, raw.LogLevel = 1500, "DEBUG"
+	raw.DeferredTCP = &DeferredTCPConfig{ProxyHandshakeTimeout: time.Minute, FailureCacheTTL: 10 * time.Second, FailureCacheCapacity: 128}
+	c, err := raw.normalized()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if key.MTU != 1500 || key.LogLevel != "debug" || key.TCPProxyHandshakeTimeout != time.Minute || key.TCPFailureCacheTTL != 10*time.Second || key.TCPFailureCacheCapacity != 128 {
-		t.Fatalf("custom settings lost: %+v", key)
+	relay, budget, err := c.forwardingConfig()
+	if err != nil || c.MTU != 1500 || c.LogLevel != "debug" || relay.ServeTCP == nil || relay.ServeUDP == nil || budget != time.Minute || relay.DeferredTCP.FailureCacheTTL != 10*time.Second || relay.DeferredTCP.FailureCacheCapacity != 128 {
+		t.Fatalf("settings lost: %+v, %v", relay, err)
 	}
+	ctrl := controller{open: func(string, uint32) (device.Device, error) { t.Fatal("opened TUN for invalid config"); return nil, nil }}
 	for _, change := range []func(*Config){
-		func(c *Config) { c.Device = " " }, func(c *Config) { c.Proxy = "" }, func(c *Config) { c.MTU = -1 },
-		func(c *Config) { c.DeferredTCP = &DeferredTCPConfig{ProxyHandshakeTimeout: -1} },
-		func(c *Config) { c.DeferredTCP = &DeferredTCPConfig{FailureCacheTTL: -1} },
-		func(c *Config) { c.DeferredTCP = &DeferredTCPConfig{FailureCacheCapacity: -1} },
+		func(c *Config) { c.Device = " " }, func(c *Config) { c.Proxy = "" }, func(c *Config) { c.Proxy = "http://test:80" }, func(c *Config) { c.MTU = -1 }, func(c *Config) { c.MTU = 65536 }, func(c *Config) { c.LogLevel = "bad" },
+		func(c *Config) { c.DeferredTCP = &DeferredTCPConfig{ProxyHandshakeTimeout: -1} }, func(c *Config) { c.DeferredTCP = &DeferredTCPConfig{FailureCacheTTL: -1} }, func(c *Config) { c.DeferredTCP = &DeferredTCPConfig{FailureCacheCapacity: -1} },
 	} {
-		c := testConfig()
-		change(&c)
-		ctrl := controller{insert: func(*engine.Key) { t.Fatal("invalid config reached engine") }}
-		if err := ctrl.Start(c); err == nil {
-			t.Fatalf("accepted %+v", c)
+		cfg := testConfig()
+		change(&cfg)
+		if err := ctrl.Start(cfg); err == nil {
+			t.Fatalf("accepted %+v", cfg)
 		}
 	}
 }
 
 func TestLifecycleErrorsAndRestart(t *testing.T) {
-	startErr, stopErr := errors.New("start"), errors.New("stop")
-	var injectedStart, injectedStop error
-	var keys []*engine.Key
-	stops := 0
-	c := controller{insert: func(k *engine.Key) { keys = append(keys, k) }, start: func() error { return injectedStart }, stop: func() error { stops++; return injectedStop }}
-	injectedStart = startErr
-	if err := c.Start(testConfig()); !errors.Is(err, startErr) {
+	failure := errors.New("cannot open device")
+	c := controller{open: func(string, uint32) (device.Device, error) { return nil, failure }}
+	if err := c.Start(testConfig()); !errors.Is(err, failure) {
 		t.Fatal(err)
 	}
-	if err := c.Stop(); err != nil || stops != 1 {
-		t.Fatal("partial-start cleanup not forwarded", err)
-	}
-	injectedStart = nil
-	cfg := testConfig()
-	cfg.DeferredTCP = &DeferredTCPConfig{}
-	cfg.RejectIPv6 = true
-	if err := c.Start(cfg); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Start(cfg); !errors.Is(err, ErrAlreadyRunning) {
-		t.Fatal(err)
-	}
-	injectedStop = stopErr
-	if err := c.Stop(); !errors.Is(err, stopErr) {
-		t.Fatal(err)
-	}
-	if err := c.Start(cfg); !errors.Is(err, ErrAlreadyRunning) {
-		t.Fatal("failed stop lost running state", err)
-	}
-	injectedStop = nil
-	if err := c.Stop(); err != nil {
+	if err := c.UpdateProxy(testConfig().Proxy); !errors.Is(err, ErrNotRunning) {
 		t.Fatal(err)
 	}
 	if err := c.Stop(); err != nil {
-		t.Fatal("repeated stop", err)
-	}
-	cfg.RejectIPv6 = false
-	if err := c.Start(cfg); err != nil {
 		t.Fatal(err)
 	}
-	if keys[len(keys)-1].RejectIPv6 || !keys[len(keys)-2].RejectIPv6 {
-		t.Fatal("stale or mutated policy on restart")
+	c.open = memoryDevice
+	if err := c.Start(testConfig()); err != nil {
+		t.Fatal(err)
+	}
+	old := c.active
+	if err := c.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Start(testConfig()); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Stop()
+	if err := old.UpdateProxy(testConfig().Proxy); !errors.Is(err, ErrNotRunning) {
+		t.Fatal("old session still accepts changes", err)
 	}
 }
 
-func TestConcurrentStartsOnlyStartOnce(t *testing.T) {
-	starts := 0
-	c := controller{insert: func(*engine.Key) {}, start: func() error { starts++; return nil }, stop: func() error { return nil }}
+func TestConcurrentStartsOnlyOpenOnce(t *testing.T) {
+	opens := 0
+	c := controller{open: func(name string, mtu uint32) (device.Device, error) { opens++; return memoryDevice(name, mtu) }}
+	defer c.Stop()
 	var wg sync.WaitGroup
 	results := make(chan error, 20)
-	for i := 0; i < 20; i++ {
-		wg.Add(1)
-		go func() { defer wg.Done(); results <- c.Start(testConfig()) }()
+	for range cap(results) {
+		wg.Go(func() { results <- c.Start(testConfig()) })
 	}
 	wg.Wait()
 	close(results)
@@ -133,21 +124,25 @@ func TestConcurrentStartsOnlyStartOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if starts != 1 || success != 1 {
-		t.Fatalf("starts=%d success=%d", starts, success)
+	if success != 1 || opens != 1 {
+		t.Fatalf("successful starts=%d opens=%d", success, opens)
 	}
 }
 
 func TestStopWaitsForStart(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
+	c := controller{open: func(name string, mtu uint32) (device.Device, error) {
+		close(entered)
+		<-release
+		return memoryDevice(name, mtu)
+	}}
 	started, stopped := make(chan error, 1), make(chan error, 1)
-	c := controller{insert: func(*engine.Key) {}, start: func() error { close(entered); <-release; return nil }, stop: func() error { return nil }}
 	go func() { started <- c.Start(testConfig()) }()
 	<-entered
 	go func() { stopped <- c.Stop() }()
 	select {
 	case <-stopped:
-		t.Fatal("stop raced with start")
+		t.Fatal("stop ran during startup")
 	default:
 	}
 	close(release)
@@ -157,7 +152,70 @@ func TestStopWaitsForStart(t *testing.T) {
 	if err := <-stopped; err != nil {
 		t.Fatal(err)
 	}
-	if c.running {
-		t.Fatal("stop did not clear running state")
+	if c.active != nil {
+		t.Fatal("stop retained session")
+	}
+}
+
+func TestUpdateProxyValidation(t *testing.T) {
+	c := controller{open: memoryDevice}
+	if err := c.UpdateProxy(testConfig().Proxy); !errors.Is(err, ErrNotRunning) {
+		t.Fatal(err)
+	}
+	if err := c.Start(testConfig()); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Stop()
+	for _, addr := range []string{"127.0.0.1:1080", "socks5://[::1]:1080", "socks5://user:p%40ss@localhost:1080"} {
+		if err := c.UpdateProxy(addr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, addr := range []string{"", "socks5://", "socks5://a", "socks5://a:0", "socks5://a:65536", "socks5://:1080", "socks5://a:abc", "http://a:80", "direct://", "socks5://a:80/path", "socks5://a:80?x=y", "socks5://a:80#x", "socks5://u:secret@a:invalid", "socks5://a%zz:80"} {
+		if err := c.UpdateProxy(addr); err == nil || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("expected sanitized validation error for %q", addr)
+		}
+	}
+}
+
+func TestUpdateProxyKeepsConfiguredHandshakeTimeout(t *testing.T) {
+	stalled := func() string {
+		t.Helper()
+		l, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { l.Close() })
+		go func() {
+			conn, err := l.Accept()
+			if err == nil {
+				defer conn.Close()
+				_, _ = io.Copy(io.Discard, conn)
+			}
+		}()
+		return l.Addr().String()
+	}
+	cfg := testConfig()
+	cfg.Proxy = stalled()
+	cfg.LogLevel = "silent"
+	cfg.DeferredTCP = &DeferredTCPConfig{ProxyHandshakeTimeout: 75 * time.Millisecond}
+	c := controller{open: memoryDevice}
+	if err := c.Start(cfg); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Stop()
+	for i := range 2 {
+		if i == 1 {
+			if err := c.UpdateProxy(stalled()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, err := c.active.relay.DialTCP(ctx, stack.TransportEndpointID{LocalAddress: tcpip.AddrFrom4([4]byte{192, 0, 2, 1}), LocalPort: 80})
+		parentErr := ctx.Err()
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || parentErr != nil {
+			t.Fatalf("stage %d: expected handshake budget before parent timeout, dial %v, parent %v", i, err, parentErr)
+		}
 	}
 }
