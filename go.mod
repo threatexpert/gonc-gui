@@ -1,6 +1,6 @@
 module gonc-gui
 
-go 1.27.1
+go 1.27.3
 
 require (
 	git.sr.ht/~jackmordaunt/go-toast/v2 v2.0.3
@@ -8,7 +8,7 @@ require (
 	github.com/kbinani/screenshot v0.0.0-20250624051815-089614a94018
 	github.com/klauspost/compress v1.20.1
 	github.com/lxn/win v0.0.0-20210218163916-a377121e959e
-	github.com/threatexpert/flowrelay v1.0.2
+	github.com/threatexpert/flowrelay v1.0.5
 	github.com/threatexpert/gonc/v2 v2.6.15
 	github.com/wailsapp/wails/v2 v2.17.1
 	github.com/zeebo/blake3 v0.2.4
@@ -17,7 +17,7 @@ require (
 	golang.org/x/sys v0.49.0
 	golang.org/x/text v0.43.0
 	golang.zx2c4.com/wireguard v0.0.0-20261006164505-2631ce99a06f
-	gvisor.dev/gvisor v0.0.0-20261010064756-cd110d9dec04
+	gvisor.dev/gvisor v0.0.0-20261202231735-52739e3c4b11
 )
 
 require (
