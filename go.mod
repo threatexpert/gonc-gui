@@ -9,7 +9,7 @@ require (
 	github.com/klauspost/compress v1.20.1
 	github.com/lxn/win v0.0.0-20210218163916-a377121e959e
 	github.com/threatexpert/flowrelay v1.0.5
-	github.com/threatexpert/gonc/v2 v2.6.15
+	github.com/threatexpert/gonc/v2 v2.6.16
 	github.com/wailsapp/wails/v2 v2.17.1
 	github.com/zeebo/blake3 v0.2.4
 	golang.org/x/image v0.42.0
