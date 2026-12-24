@@ -312,9 +312,7 @@ deferred TCP handshakes enabled and local IPv6 rejection set by the exit probe.
 In the Go binding, `StartFlowRelayWithPolicy` exposes the same two settings.
 The five-argument `StartFlowRelay` uses early TCP handshakes and leaves local
 IPv6 rejection disabled. External AAR clients must update their VPN method
-calls to the new FlowRelay names when upgrading. The APK build packages the
-checked-in `mobilegonc.aar`. Run the AAR update script when the bindings or
-their Go dependencies change.
+calls to the new FlowRelay names when upgrading.
 
 The project, local CLI and GitHub workflow use Wails v2.17.1. For a manual
 desktop build, set `GOWORK=off` and use `wails build` with the desired platform
@@ -333,7 +331,9 @@ without it stops with `undefined: build_gonc_gui_with_tags_gonc_noexec`, so
 pass it to your own commands too, for example `wails dev -tags gonc_noexec` or
 `go test -tags gonc_noexec ./...`.
 
-Rebuild the Android Go bridge from the gonc-gui repository root:
+GitHub Releases build the Android AAR from source. Git ignores the generated
+AAR and sources JAR. Before your first local APK build and whenever the Android
+bindings or their Go dependencies change, run this from the repository root:
 
 ```text
 android\update-mobilegonc-aar.bat

@@ -99,6 +99,10 @@ android/
 
 ## Build APKs
 
+Before your first local build, run `.\update-mobilegonc-aar.bat` from this
+directory to generate the AAR and sources JAR. Git ignores both files.
+The GitHub release workflow builds the AAR automatically.
+
 From this directory:
 
 ```powershell

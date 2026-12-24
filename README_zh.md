@@ -276,7 +276,8 @@ gonc 的 Shell 服务端（`:sh`、`-shellagent`）、Shell 客户端（`-shell`
 `undefined: build_gonc_gui_with_tags_gonc_noexec`，因此自行执行的命令也需要
 加上，例如 `wails dev -tags gonc_noexec` 或 `go test -tags gonc_noexec ./...`。
 
-Android 绑定或其 Go 依赖变动后，在仓库根目录重新生成 AAR：
+GitHub 发布流程会从源码构建 AAR。生成的 AAR 和源码 JAR 均由 Git 忽略。
+首次在本地构建 APK 前，以及 Android 绑定或其 Go 依赖变动后，请在仓库根目录运行以下命令。
 
 ```text
 android\update-mobilegonc-aar.bat
