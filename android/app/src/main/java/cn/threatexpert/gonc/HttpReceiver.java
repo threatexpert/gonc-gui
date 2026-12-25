@@ -36,6 +36,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -143,11 +144,13 @@ final class HttpReceiver {
         }
         Context applicationContext = context.getApplicationContext();
         TargetResolver resolver = new TargetResolver(applicationContext == null ? context : applicationContext, tree);
+        // Listing the folder first pays off only when several files are checked.
+        boolean batch = files.size() > 1;
         for (RemoteFile file : files) {
             if (file == null || file.isDir) {
                 continue;
             }
-            DocumentInfo info = resolver.findExisting(file.path, file.name, file.size);
+            DocumentInfo info = resolver.findExisting(file.path, file.name, file.size, batch);
             if (info != null) {
                 String name = info.displayName;
                 if (name == null || name.isEmpty()) {
@@ -1233,8 +1236,8 @@ final class HttpReceiver {
      * {@code stem-1ext}. Different OEM file pickers use slightly different separators,
      * so accept an optional separator + parens around the digits.
      */
-    private static boolean isNameVariant(String candidate, String base) {
-        if (candidate == null) {
+    static boolean isNameVariant(String candidate, String base) {
+        if (candidate == null || base == null) {
             return false;
         }
         if (candidate.equals(base)) {
@@ -1335,8 +1338,10 @@ final class HttpReceiver {
         private final SharedPreferences targetPrefs;
         private final String saveKeyPrefix;
         private final Map<String, Uri> treeDirectoryCache = new LinkedHashMap<>();
-        private final Map<String, Map<String, DocumentInfo>> treeChildrenCache = new LinkedHashMap<>();
-        private final Map<String, Map<String, DocumentInfo>> publicFilesCache = new LinkedHashMap<>();
+        private final Map<String, ReceivedFileVariantIndex<DocumentInfo>> treeChildrenCache = new LinkedHashMap<>();
+        private final Map<String, ReceivedFileVariantIndex<DocumentInfo>> publicFilesCache = new LinkedHashMap<>();
+        private final Map<String, ReceivedFileVariantIndex<DocumentInfo>> legacyFilesCache = new LinkedHashMap<>();
+        private final Map<String, DocumentInfo> cachedByUri = new HashMap<>();
         private final ReceiveTargetClaims claims = new ReceiveTargetClaims();
 
         TargetResolver(Context context, Uri treeUri) {
@@ -1368,6 +1373,10 @@ final class HttpReceiver {
             String uriStr = targetPrefs.getString(targetKey(remotePath), null);
             if (uriStr == null) {
                 return null;
+            }
+            DocumentInfo cached = cachedByUri.get(uriStr);
+            if (cached != null) {
+                return cached;
             }
             Uri uri = Uri.parse(uriStr);
             DocumentInfo info = uriInfo(uri);
@@ -1429,41 +1438,49 @@ final class HttpReceiver {
             return new DocumentInfo(uri, size, modifiedMs, directory, sizeKnown, name);
         }
 
-        DocumentInfo findExisting(String remotePath, String fallbackName, long expectedSize) {
-            DocumentInfo remembered = rememberedTarget(remotePath, false);
-            if (isAvailableTarget(remembered, expectedSize)) {
-                return remembered;
+        DocumentInfo findExisting(String remotePath, String fallbackName, long expectedSize, boolean batch) {
+            if (!batch) {
+                // One lookup of the saved URI is much cheaper than listing a large folder.
+                DocumentInfo remembered = rememberedTarget(remotePath, false);
+                if (isAvailableTarget(remembered, expectedSize)) {
+                    return remembered;
+                }
             }
 
             String[] parts = pathParts(remotePath);
             String name = parts.length == 0 ? safeName(fallbackName) : parts[parts.length - 1];
+            ReceivedFileVariantIndex<DocumentInfo> dirFiles = null;
             if (treeUri != null) {
                 Uri parent = treeDirectoryCache.get("");
                 for (String part : parentPath(parts)) {
                     DocumentInfo directory = treeChild(parent, part);
                     if (directory == null || !directory.directory) {
-                        return null;
+                        parent = null;
+                        break;
                     }
                     parent = directory.uri;
                 }
-                return availableVariant(treeChildren(parent), name, expectedSize);
+                if (parent != null) {
+                    dirFiles = treeChildren(parent);
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                dirFiles = publicFiles(publicRelativeDir(parts));
+            } else {
+                dirFiles = legacyFiles(publicDownloadDir(parts));
             }
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                return availableVariant(publicFiles(publicRelativeDir(parts)), name, expectedSize);
+            if (batch) {
+                // Directory snapshot populates cachedByUri, avoiding per-file Binder queries
+                // when checking thousands of remembered URIs in the same folder.
+                DocumentInfo remembered = rememberedTarget(remotePath, false);
+                if (isAvailableTarget(remembered, expectedSize)) {
+                    return remembered;
+                }
             }
-
-            File dir = publicDownloadDir(parts);
-            File[] children = dir.listFiles();
-            if (children == null) {
+            if (dirFiles == null) {
                 return null;
             }
-            Map<String, DocumentInfo> existing = new LinkedHashMap<>();
-            for (File child : children) {
-                existing.put(child.getName(), new DocumentInfo(
-                        Uri.fromFile(child), child.length(), child.lastModified(), child.isDirectory(), true, child.getName()));
-            }
-            return availableVariant(existing, name, expectedSize);
+            return availableVariant(dirFiles, name, expectedSize);
         }
 
         private boolean isAvailableTarget(DocumentInfo info, long expectedSize) {
@@ -1472,12 +1489,10 @@ final class HttpReceiver {
                     ReceivedFileMatcher.reportedSize(info.sizeKnown, info.size), expectedSize);
         }
 
-        private DocumentInfo availableVariant(Map<String, DocumentInfo> files, String name, long expectedSize) {
-            List<DocumentInfo> candidates = new ArrayList<>();
-            for (Map.Entry<String, DocumentInfo> entry : files.entrySet()) {
-                if (isNameVariant(entry.getKey(), name)) {
-                    candidates.add(entry.getValue());
-                }
+        private DocumentInfo availableVariant(ReceivedFileVariantIndex<DocumentInfo> files, String name, long expectedSize) {
+            List<DocumentInfo> candidates = files.variantsOf(name);
+            if (candidates.isEmpty()) {
+                return null;
             }
             boolean[] readable = new boolean[candidates.size()];
             boolean[] directory = new boolean[candidates.size()];
@@ -1495,6 +1510,14 @@ final class HttpReceiver {
         boolean canRead(Uri uri) {
             if (uri == null) {
                 return false;
+            }
+            if ("file".equals(uri.getScheme())) {
+                String filePath = uri.getPath();
+                if (filePath == null) {
+                    return false;
+                }
+                File file = new File(filePath);
+                return file.isFile() && file.canRead();
             }
             try (AssetFileDescriptor descriptor = resolver.openAssetFileDescriptor(uri, "r")) {
                 return descriptor != null;
@@ -1565,7 +1588,7 @@ final class HttpReceiver {
                 return ensurePublicFile(parts, name, remotePath, replaceExisting);
             }
             Uri parent = ensureTreeDirectory(parentPath(parts));
-            Map<String, DocumentInfo> files = treeChildren(parent);
+            ReceivedFileVariantIndex<DocumentInfo> files = treeChildren(parent);
             DocumentInfo existing = files.get(name);
             if (existing != null && !existing.directory) {
                 checkUnclaimed(existing, remotePath);
@@ -1573,7 +1596,12 @@ final class HttpReceiver {
                     rememberTarget(remotePath, existing.uri);
                     return existing;
                 }
-                if (DocumentsContract.deleteDocument(resolver, existing.uri)) files.remove(name);
+                if (DocumentsContract.deleteDocument(resolver, existing.uri)) {
+                    files.remove(name);
+                    if (existing.uri != null) {
+                        cachedByUri.remove(existing.uri.toString());
+                    }
+                }
             }
             String mimeType = mimeTypeForSave(name, MimeTypeMap.getSingleton()::getMimeTypeFromExtension);
             return createNamedTarget(name, remotePath, files,
@@ -1581,7 +1609,7 @@ final class HttpReceiver {
         }
 
         private DocumentInfo createNamedTarget(String name, String remotePath,
-                                               Map<String, DocumentInfo> files, CreateTarget create) throws Exception {
+                                               ReceivedFileVariantIndex<DocumentInfo> files, CreateTarget create) throws Exception {
             int rejected = 0;
             for (int number = 0; ; number++) {
                 String candidate = numberedFileName(name, number);
@@ -1595,6 +1623,7 @@ final class HttpReceiver {
                 DocumentInfo existing = files.get(actual);
                 if (existing == null && acceptsCreatedName(name, candidate, actual)) {
                     files.put(actual, info);
+                    cachedByUri.put(uri.toString(), info);
                     rememberTarget(remotePath, uri);
                     return info;
                 }
@@ -1650,13 +1679,13 @@ final class HttpReceiver {
             return treeChildren(parent).get(name);
         }
 
-        private Map<String, DocumentInfo> treeChildren(Uri parent) {
+        private ReceivedFileVariantIndex<DocumentInfo> treeChildren(Uri parent) {
             String parentId = DocumentsContract.getDocumentId(parent);
-            Map<String, DocumentInfo> cached = treeChildrenCache.get(parentId);
+            ReceivedFileVariantIndex<DocumentInfo> cached = treeChildrenCache.get(parentId);
             if (cached != null) {
                 return cached;
             }
-            Map<String, DocumentInfo> childrenMap = new LinkedHashMap<>();
+            ReceivedFileVariantIndex<DocumentInfo> childrenMap = new ReceivedFileVariantIndex<>();
             Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId);
             String[] columns = {
                     DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -1678,7 +1707,9 @@ final class HttpReceiver {
                         long modifiedMs = cursor.isNull(3) ? 0 : cursor.getLong(3);
                         Uri childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, cursor.getString(0));
                         boolean directory = DocumentsContract.Document.MIME_TYPE_DIR.equals(cursor.getString(4));
-                        childrenMap.put(childName, new DocumentInfo(childUri, size, modifiedMs, directory, sizeKnown, childName));
+                        DocumentInfo info = new DocumentInfo(childUri, size, modifiedMs, directory, sizeKnown, childName);
+                        childrenMap.put(childName, info);
+                        cachedByUri.put(childUri.toString(), info);
                     }
                 } finally {
                     cursor.close();
@@ -1691,12 +1722,17 @@ final class HttpReceiver {
         private DocumentInfo ensurePublicFile(String[] parts, String name, String remotePath, boolean replaceExisting) throws Exception {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 String relativeDir = publicRelativeDir(parts);
-                Map<String, DocumentInfo> files = publicFiles(relativeDir);
+                ReceivedFileVariantIndex<DocumentInfo> files = publicFiles(relativeDir);
                 if (replaceExisting) {
                     DocumentInfo existing = files.get(name);
                     if (existing != null) {
                         checkUnclaimed(existing, remotePath);
-                        if (resolver.delete(existing.uri, null, null) > 0) files.remove(name);
+                        if (resolver.delete(existing.uri, null, null) > 0) {
+                            files.remove(name);
+                            if (existing.uri != null) {
+                                cachedByUri.remove(existing.uri.toString());
+                            }
+                        }
                     }
                 } else {
                     // When no saved URI is available, resume from a download we can see by name.
@@ -1744,13 +1780,13 @@ final class HttpReceiver {
             }
         }
 
-        private Map<String, DocumentInfo> publicFiles(String relativeDir) {
+        private ReceivedFileVariantIndex<DocumentInfo> publicFiles(String relativeDir) {
             String normalizedDir = ensureTrailingSlash(relativeDir);
-            Map<String, DocumentInfo> cached = publicFilesCache.get(normalizedDir);
+            ReceivedFileVariantIndex<DocumentInfo> cached = publicFilesCache.get(normalizedDir);
             if (cached != null) {
                 return cached;
             }
-            Map<String, DocumentInfo> files = new LinkedHashMap<>();
+            ReceivedFileVariantIndex<DocumentInfo> files = new ReceivedFileVariantIndex<>();
             String[] columns = {
                     MediaStore.Downloads._ID,
                     MediaStore.Downloads.DISPLAY_NAME,
@@ -1774,7 +1810,9 @@ final class HttpReceiver {
                         long size = sizeKnown ? cursor.getLong(2) : 0;
                         long modifiedMs = cursor.isNull(3) ? 0 : cursor.getLong(3) * 1000L;
                         Uri uri = Uri.withAppendedPath(MediaStore.Downloads.EXTERNAL_CONTENT_URI, String.valueOf(id));
-                        files.put(name, new DocumentInfo(uri, size, modifiedMs, false, sizeKnown, name));
+                        DocumentInfo info = new DocumentInfo(uri, size, modifiedMs, false, sizeKnown, name);
+                        files.put(name, info);
+                        cachedByUri.put(uri.toString(), info);
                     }
                 } finally {
                     cursor.close();
@@ -1784,11 +1822,32 @@ final class HttpReceiver {
             return files;
         }
 
-        private DocumentInfo bestResumeVariant(Map<String, DocumentInfo> files, String name) {
+        private ReceivedFileVariantIndex<DocumentInfo> legacyFiles(File dir) {
+            String key = dir.getAbsolutePath();
+            ReceivedFileVariantIndex<DocumentInfo> cached = legacyFilesCache.get(key);
+            if (cached != null) {
+                return cached;
+            }
+            ReceivedFileVariantIndex<DocumentInfo> existing = new ReceivedFileVariantIndex<>();
+            File[] children = dir.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    Uri uri = Uri.fromFile(child);
+                    DocumentInfo info = new DocumentInfo(
+                            uri, child.length(), child.lastModified(), child.isDirectory(), true, child.getName());
+                    existing.put(child.getName(), info);
+                    cachedByUri.put(uri.toString(), info);
+                }
+            }
+            legacyFilesCache.put(key, existing);
+            return existing;
+        }
+
+        private DocumentInfo bestResumeVariant(ReceivedFileVariantIndex<DocumentInfo> files, String name) {
             DocumentInfo best = null;
-            for (Map.Entry<String, DocumentInfo> entry : files.entrySet()) {
-                if (isNameVariant(entry.getKey(), name) && (best == null || entry.getValue().size > best.size)) {
-                    best = entry.getValue();
+            for (DocumentInfo candidate : files.variantsOf(name)) {
+                if (best == null || candidate.size > best.size) {
+                    best = candidate;
                 }
             }
             return best;

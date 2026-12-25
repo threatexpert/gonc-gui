@@ -5,9 +5,22 @@ import java.util.Map;
 
 final class ReceivedTargetRefresh {
     static final int MAX_ATTEMPTS = 5;
+    static final long SETTLE_WINDOW_MS = 15_000L;
     private static final long[] RETRY_DELAYS_MS = {100L, 200L, 400L, 800L};
 
     private ReceivedTargetRefresh() {
+    }
+
+    /**
+     * Storage providers can list new files late, so a lookup is worth repeating right
+     * after a download ends. At other times a missing file is simply not downloaded.
+     */
+    static boolean shouldRetry(boolean completionRefresh, long downloadFinishedAtMs, long nowMs) {
+        if (completionRefresh) {
+            return true;
+        }
+        long elapsed = nowMs - downloadFinishedAtMs;
+        return downloadFinishedAtMs > 0 && elapsed >= 0 && elapsed <= SETTLE_WINDOW_MS;
     }
 
     interface Lookup<T> {

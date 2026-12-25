@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public class ReceivedTargetRefreshTest {
@@ -47,5 +48,18 @@ public class ReceivedTargetRefreshTest {
         assertEquals(ReceivedTargetRefresh.MAX_ATTEMPTS, calls.get());
         assertEquals(Collections.singletonMap("one.txt", "one"), settled);
         assertTrue(calls.get() > 1);
+    }
+
+    @Test
+    public void retriesOnlyWhileNewFilesMayStillBeSettling() {
+        long finished = 1_000_000L;
+        long window = ReceivedTargetRefresh.SETTLE_WINDOW_MS;
+
+        assertTrue(ReceivedTargetRefresh.shouldRetry(true, 0L, finished));
+        assertTrue(ReceivedTargetRefresh.shouldRetry(false, finished, finished));
+        assertTrue(ReceivedTargetRefresh.shouldRetry(false, finished, finished + window));
+        assertFalse(ReceivedTargetRefresh.shouldRetry(false, finished, finished + window + 1));
+        assertFalse("clock moved back", ReceivedTargetRefresh.shouldRetry(false, finished, finished - 1));
+        assertFalse("nothing downloaded", ReceivedTargetRefresh.shouldRetry(false, 0L, 5L));
     }
 }

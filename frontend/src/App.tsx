@@ -1,4 +1,4 @@
-import {Fragment, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode} from 'react';
+import {Fragment, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode} from 'react';
 import QRCode from 'qrcode';
 import type {KeyboardEvent as ReactKeyboardEvent} from 'react';
 import {prepareZXingModule, readBarcodes, type ReaderOptions} from 'zxing-wasm/reader';
@@ -13,6 +13,13 @@ import {ProfileStrip} from './ProfileStrip';
 import {ProfileDeleteDialog} from './ProfileDeleteDialog';
 import {NearbyDialogs, NearbyPage, nearbyText, useNearbyModel} from './NearbyPage';
 import {ReceiveComparison} from './ReceiveComparison';
+import {RemoteFileList, type RemoteListEntry} from './RemoteFileList';
+import {
+  hasSelectedParent,
+  isEffectivelySelected,
+  normalizeRemotePath,
+  parentRemotePath as parentPath,
+} from './remoteFileListState';
 import {acceptReceiveReport, isPeerWaitTimeout} from './receiveConnectionState';
 import {readLastMode, saveLastMode, startupFileMode} from './pagePreference';
 import {createVpnDisconnectCoordinator, vpnDisconnectView, type VpnDisconnectPhase} from './vpnDisconnectState';
@@ -1459,6 +1466,33 @@ function App() {
   const revealFileLabel = runtimePlatform === 'windows'
     ? t.revealReceivedFileWindows
     : (runtimePlatform === 'darwin' ? t.revealReceivedFileMac : t.revealReceivedFileOther);
+  const remoteListLabels = useMemo(() => ({
+    refreshing: t.refreshing,
+    notConnectedTitle: t.notConnectedTitle,
+    listHint: t.listHint,
+    emptyFolder: t.emptyFolder,
+    name: t.name,
+    modifiedTime: t.modifiedTime,
+    size: t.size,
+    dir: t.dir,
+    file: t.file,
+    localAvailable: t.localAvailable,
+    revealFileLabel,
+  }), [t, revealFileLabel]);
+  const remoteListHandlersRef = useRef({
+    toggleSelected: (_path: string) => {},
+    browseRemotePath: (_path: string) => {},
+    revealReceivedFile: (_file: RemoteListEntry) => {},
+  });
+  const handleRemoteToggleSelected = useCallback((path: string) => {
+    remoteListHandlersRef.current.toggleSelected(path);
+  }, []);
+  const handleRemoteBrowsePath = useCallback((path: string) => {
+    remoteListHandlersRef.current.browseRemotePath(path);
+  }, []);
+  const handleRemoteRevealFile = useCallback((file: RemoteListEntry) => {
+    remoteListHandlersRef.current.revealReceivedFile(file);
+  }, []);
   const activeDownloadWarning = downloadWarning && downloadWarning.until > nowTick ? downloadWarning : null;
 
   useEffect(() => {
@@ -1865,16 +1899,19 @@ function App() {
     if (generation !== receivedCheckGeneration.current || receivedDownloadActive.current) {
       return;
     }
-    const paths = new Set(files.map((file) => normalizeRemotePath(file.path)));
+    const filesByPath = new Map<string, VisibleEntry>();
+    for (const file of files) {
+      filesByPath.set(normalizeRemotePath(file.path), file);
+    }
     setReceivedLocalFiles((current) => {
       if (generation !== receivedCheckGeneration.current || receivedDownloadActive.current) {
         return current;
       }
       const next = new Map(current);
-      paths.forEach((path) => next.delete(path));
+      filesByPath.forEach((_file, path) => next.delete(path));
       checked.forEach((state) => {
         const path = normalizeRemotePath(state.remotePath);
-        const remote = files.find((file) => normalizeRemotePath(file.path) === path);
+        const remote = filesByPath.get(path);
         if (state.available && remote) {
           next.set(path, {saveDir: root, size: remote.size});
         }
@@ -3046,6 +3083,12 @@ function App() {
     setExcludedPaths(nextExcluded);
   }
 
+  remoteListHandlersRef.current.toggleSelected = toggleSelected;
+  remoteListHandlersRef.current.browseRemotePath = browseRemotePath;
+  remoteListHandlersRef.current.revealReceivedFile = (file: RemoteListEntry) => {
+    void revealReceivedFile(file as VisibleEntry);
+  };
+
   function localizeError(message: string) {
     if (message.includes('VPN administrator authorization canceled')) {
       return t.vpnAuthorizationCanceled;
@@ -3545,69 +3588,24 @@ function App() {
           </div>
         )}
         {downloadError && <div className="remote-error">{downloadError}</div>}
-        <div className="remote-list">
-          {remoteListLoading && (
-            <div className="remote-loading">
-              <span className="spinner-dot" aria-hidden="true" />
-              <span>{t.refreshing}</span>
-            </div>
-          )}
-          {!remoteList ? (
-            <div className="empty-state">
-              <span className="empty-icon"><Icon name="folder" /></span>
-              <strong>{receiveRunning ? receiveStatus.label : t.notConnectedTitle}</strong>
-              <p>{t.listHint}</p>
-            </div>
-          ) : visibleEntries.length === 0 ? (
-            <div className="empty-state compact"><p>{t.emptyFolder}</p></div>
-          ) : (
-            <>
-              <div className="remote-row remote-head" aria-hidden="true">
-                <span />
-                <span>{t.name}</span>
-                <span>{t.modifiedTime}</span>
-                <span>{t.size}</span>
-                <span />
-              </div>
-              {visibleEntries.map((file) => {
-                const received = file.is_dir ? undefined : receivedLocalFiles.get(normalizeRemotePath(file.path));
-                const local = received?.size === file.size ? received : undefined;
-                const selected = isEffectivelySelected(file.path, selectedPaths, excludedPaths);
-                return (
-                  <div className={`remote-row${selected ? ' selected' : ''}`} key={file.path}>
-                    <input
-                      type="checkbox"
-                      checked={selected}
-                      onChange={() => toggleSelected(file.path)}
-                      aria-label={file.name}
-                    />
-                    <span className="remote-name">
-                      <span className={`type-icon ${file.is_dir ? 'folder' : 'file'}`} aria-label={file.is_dir ? t.dir : t.file} title={file.is_dir ? t.dir : t.file}>
-                        <Icon name={file.is_dir ? 'folder' : 'file'} />
-                      </span>
-                      {file.is_dir ? (
-                        <button type="button" className="folder-link" onClick={() => browseRemotePath(file.path)} title={file.name}>{file.name}</button>
-                      ) : (
-                        <strong className={local ? 'local-filename' : ''} title={file.name}>{file.name}</strong>
-                      )}
-                      {file.link_target && <small title={file.link_target}>{file.size < 0 ? (lang === 'zh' ? '链接目标不可用' : 'Link target unavailable') : (lang === 'zh' ? '链接' : 'Link')}</small>}
-                      {local && <span className="local-tag"><Icon name="check" />{t.localAvailable}</span>}
-                    </span>
-                    <em>{file.link_target && file.size < 0 ? '—' : formatModTime(file.mod_time)}</em>
-                    <em>{file.is_dir || file.size < 0 ? '' : formatBytes(file.size)}</em>
-                    <span className="remote-row-action">
-                      {local && (
-                        <button className="reveal-received-file" aria-label={revealFileLabel} title={revealFileLabel} disabled={receivedActionsUnavailable} onClick={() => revealReceivedFile(file)}>
-                          <span className="reveal-folder-icon" aria-hidden="true"><Icon name="folderOpen" /></span>
-                        </button>
-                      )}
-                    </span>
-                  </div>
-                );
-              })}
-            </>
-          )}
-        </div>
+        <RemoteFileList
+          hasRemoteList={Boolean(remoteList)}
+          remoteListLoading={remoteListLoading}
+          receiveRunning={receiveRunning}
+          receiveStatusLabel={receiveStatus.label}
+          currentRemotePath={currentRemotePath}
+          visibleEntries={visibleEntries}
+          selectedPaths={selectedPaths}
+          excludedPaths={excludedPaths}
+          receivedLocalFiles={receivedLocalFiles}
+          receivedActionsUnavailable={receivedActionsUnavailable}
+          lang={lang}
+          labels={remoteListLabels}
+          formatBytes={formatBytes}
+          onToggleSelected={handleRemoteToggleSelected}
+          onBrowseRemotePath={handleRemoteBrowsePath}
+          onRevealReceivedFile={handleRemoteRevealFile}
+        />
         {downloadProgress && (
           <div className="progress">
             <div className="progress-top">
@@ -4641,14 +4639,6 @@ function remoteBaseName(path: string) {
   return normalized.slice(normalized.lastIndexOf('/') + 1);
 }
 
-function normalizeRemotePath(value: string) {
-  const normalized = `/${value || '/'}`.replace(/\\/g, '/').replace(/\/+/g, '/');
-  if (normalized.length > 1) {
-    return normalized.replace(/\/$/, '');
-  }
-  return '/';
-}
-
 function relativeRemotePath(filePath: string, currentPath: string) {
   if (currentPath === '/') {
     return filePath.replace(/^\//, '');
@@ -4661,15 +4651,6 @@ function relativeRemotePath(filePath: string, currentPath: string) {
 
 function joinRemotePath(base: string, name: string) {
   return normalizeRemotePath(`${base}/${name}`);
-}
-
-function parentPath(value: string) {
-  const normalized = normalizeRemotePath(value);
-  if (normalized === '/') {
-    return '/';
-  }
-  const index = normalized.lastIndexOf('/');
-  return index <= 0 ? '/' : normalized.slice(0, index);
 }
 
 function remoteBreadcrumbs(value: string) {
@@ -4704,37 +4685,6 @@ function selectedRemoteSize(files: RemoteFile[], selectedPaths: Set<string>, exc
   return total;
 }
 
-function isEffectivelySelected(path: string, selectedPaths: Set<string>, excludedPaths: Set<string>) {
-  const normalized = normalizeRemotePath(path);
-  const selectedRank = longestRemoteRuleMatch(normalized, selectedPaths);
-  if (selectedRank < 0) {
-    return false;
-  }
-  const excludedRank = longestRemoteRuleMatch(normalized, excludedPaths);
-  return excludedRank < 0 || selectedRank > excludedRank;
-}
-
-function hasSelectedParent(path: string, selectedPaths: Set<string>) {
-  const parent = parentPath(path);
-  return parent !== path && longestRemoteRuleMatch(parent, selectedPaths) >= 0;
-}
-
-function longestRemoteRuleMatch(path: string, rules: Set<string>) {
-  const normalized = normalizeRemotePath(path).replace(/\/+$/, '') || '/';
-  let best = -1;
-  rules.forEach((rule) => {
-    const item = normalizeRemotePath(rule).replace(/\/+$/, '') || '/';
-    if (item === '/') {
-      best = Math.max(best, 0);
-      return;
-    }
-    if (normalized === item || normalized.startsWith(`${item}/`)) {
-      best = Math.max(best, item.split('/').filter(Boolean).length + 1);
-    }
-  });
-  return best;
-}
-
 function formatBytes(value: number) {
   if (!value) {
     return '0 B';
@@ -4751,23 +4701,6 @@ function formatBytes(value: number) {
 
 function formatRate(value: number) {
   return `${formatBytes(value)}/s`;
-}
-
-function formatModTime(value: string) {
-  if (!value) {
-    return '-';
-  }
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    return '-';
-  }
-  return date.toLocaleString(undefined, {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
 }
 
 function formatPercent(done: number, total: number) {

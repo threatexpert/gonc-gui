@@ -1572,6 +1572,16 @@ input[type="checkbox"] {
   border-bottom: 0;
 }
 
+.remote-row:not(.remote-head) {
+  height: 38px;
+  box-sizing: border-box;
+}
+
+.remote-virtual-spacer {
+  flex: none;
+  pointer-events: none;
+}
+
 .remote-row:not(.remote-head):hover {
   background: var(--surface-2);
 }

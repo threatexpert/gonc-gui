@@ -1,0 +1,7 @@
+{
+  "extends": "./tsconfig.send-content-test.json",
+  "compilerOptions": {
+    "outDir": "node_modules/.cache/gonc-remote-list-tests"
+  },
+  "include": ["src/remoteFileListState.ts", "tests/remoteFileListState.test.ts"]
+}

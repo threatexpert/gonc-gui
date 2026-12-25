@@ -6,6 +6,8 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.text.Editable;
 import android.text.TextWatcher;
@@ -14,14 +16,20 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.AbsListView;
+import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.ProgressBar;
 import android.widget.PopupMenu;
-import android.widget.ScrollView;
 import android.widget.TextView;
+
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -41,6 +49,9 @@ import java.util.function.BiConsumer;
  * shared activity/metrics chrome by pulling {@link #metrics()}/{@link #endpoint()}.
  */
 final class ReceiveController {
+    private static final DateTimeFormatter TIMESTAMP_FORMATTER =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+
     private ModuleHost host;
     private final TransferMetrics receiveMetrics = new TransferMetrics(true);
     private final ReceiveReportState receiveReportState = new ReceiveReportState();
@@ -107,8 +118,14 @@ final class ReceiveController {
     private Button downloadSelectedButton;
     private Button connectButton;
     private Button scanConnectButton;
-    private final Map<String, CheckBox> remoteFileCheckboxes = new LinkedHashMap<>();
-    private boolean updatingRemoteSelectionViews;
+    private RemoteFilesAdapter remoteFilesAdapter;
+    private long remoteFilesRevision;
+    private long cachedVisibleRevision = -1L;
+    private String cachedVisiblePath;
+    private List<HttpReceiver.RemoteFile> cachedVisibleRemoteFiles = Collections.emptyList();
+    private String savedListScrollPath;
+    private int savedListFirstVisiblePosition;
+    private int savedListTopOffset;
 
     ReceiveController(ModuleHost host) {
         this.host = host;
@@ -347,6 +364,7 @@ final class ReceiveController {
         remoteCurrentPath = "";
         remoteCurrentPathMissing = false;
         remoteFiles.clear();
+        invalidateRemoteFilesCache(true);
         selectedRemotePaths.clear();
         excludedRemotePaths.clear();
         remoteFileCount = 0;
@@ -373,6 +391,10 @@ final class ReceiveController {
     // --- view -------------------------------------------------------------
 
     View panel() {
+        remoteFilesAdapter = null;
+        remoteFilesSummaryTextView = null;
+        remoteFilesTotalSummaryTextView = null;
+        downloadSelectedButton = null;
         LinearLayout box = column();
         box.addView(receivePanel());
         if (shouldShowRemoteFilesPanel()) {
@@ -519,18 +541,21 @@ final class ReceiveController {
 
     private View remoteFilesPanel() {
         LinearLayout card = card();
-        remoteFileCheckboxes.clear();
+        remoteFilesAdapter = null;
         card.addView(sectionTitle(string(R.string.remote_files)));
+
+        List<HttpReceiver.RemoteFile> visible = visibleRemoteFiles();
+        boolean hasVisible = !visible.isEmpty();
 
         LinearLayout pathRow = row();
         pathRow.setGravity(Gravity.CENTER_VERTICAL);
         pathRow.addView(remoteBreadcrumbView(), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         Button selectAll = quietTouchButton(string(R.string.select_all));
-        setControlEnabled(selectAll, canClickRemoteAction() && !visibleRemoteFiles().isEmpty());
+        setControlEnabled(selectAll, canClickRemoteAction() && hasVisible);
         selectAll.setOnClickListener(v -> selectVisibleRemoteFiles());
         pathRow.addView(selectAll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
         Button invert = quietTouchButton(string(R.string.invert_selection));
-        setControlEnabled(invert, canClickRemoteAction() && !visibleRemoteFiles().isEmpty());
+        setControlEnabled(invert, canClickRemoteAction() && hasVisible);
         invert.setOnClickListener(v -> invertVisibleRemoteFiles());
         pathRow.addView(invert, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
         Button refresh = quietTouchButton(string(R.string.refresh));
@@ -548,30 +573,66 @@ final class ReceiveController {
             return card;
         }
 
-        List<HttpReceiver.RemoteFile> visible = visibleRemoteFiles();
-        LinearLayout list = column();
-        remoteFileCheckboxes.clear();
-        if (!remoteCurrentPath.isEmpty()) {
-            list.addView(parentDirectoryRow());
-        }
-        if (remoteCurrentPathMissing) {
-            list.addView(text(string(R.string.folder_missing), 13, muted(), Typeface.NORMAL), blockParams(dp(8)));
-        } else if (visible.isEmpty()) {
-            list.addView(text(currentRoot ? string(R.string.toast_no_remote_files) : string(R.string.folder_empty), 13, muted(), Typeface.NORMAL), blockParams(dp(8)));
-        } else {
-            for (HttpReceiver.RemoteFile file : visible) {
-                list.addView(remoteFileRow(file));
-            }
-        }
-        ScrollView listScroll = new InterceptingScrollView(context());
-        listScroll.setFillViewport(false);
-        listScroll.setBackground(rounded(Color.rgb(248, 251, 255), dp(8), Color.rgb(226, 232, 240), 1));
-        listScroll.addView(list, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        int rowCount = visible.size() + (remoteCurrentPath.isEmpty() ? 0 : 1) + (visible.isEmpty() || remoteCurrentPathMissing ? 1 : 0);
+        boolean showParent = !remoteCurrentPath.isEmpty();
+        int rowCount = visible.size() + (showParent ? 1 : 0) + (visible.isEmpty() || remoteCurrentPathMissing ? 1 : 0);
         int listHeight = Math.min(dp(340), Math.max(dp(96), rowCount * dp(58) + dp(16)));
         LinearLayout.LayoutParams listParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, listHeight);
         listParams.setMargins(0, dp(8), 0, 0);
-        card.addView(listScroll, listParams);
+
+        if (remoteCurrentPathMissing || visible.isEmpty()) {
+            LinearLayout emptyBox = column();
+            emptyBox.setPadding(dp(6), dp(6), dp(6), dp(6));
+            emptyBox.setBackground(rounded(Color.rgb(248, 251, 255), dp(8), Color.rgb(226, 232, 240), 1));
+            if (showParent) {
+                emptyBox.addView(parentDirectoryRow());
+            }
+            String message = remoteCurrentPathMissing
+                    ? string(R.string.folder_missing)
+                    : (currentRoot ? string(R.string.toast_no_remote_files) : string(R.string.folder_empty));
+            emptyBox.addView(text(message, 13, muted(), Typeface.NORMAL), blockParams(dp(8)));
+            card.addView(emptyBox, listParams);
+        } else {
+            ListView listView = new InterceptingListView(context());
+            listView.setBackground(rounded(Color.rgb(248, 251, 255), dp(8), Color.rgb(226, 232, 240), 1));
+            listView.setDivider(new ColorDrawable(Color.TRANSPARENT));
+            listView.setDividerHeight(dp(6));
+            listView.setSelector(new ColorDrawable(Color.TRANSPARENT));
+            listView.setCacheColorHint(Color.TRANSPARENT);
+            listView.setPadding(dp(6), dp(6), dp(6), dp(6));
+            listView.setClipToPadding(false);
+            // Rows hold several controls, so a keyboard must be able to reach each one.
+            listView.setItemsCanFocus(true);
+            RemoteFilesAdapter adapter = new RemoteFilesAdapter(visible, showParent);
+            remoteFilesAdapter = adapter;
+            listView.setAdapter(adapter);
+            String currentNormalized = normalizeRemotePath(remoteCurrentPath);
+            if (currentNormalized.equals(savedListScrollPath)) {
+                int targetPos = Math.min(savedListFirstVisiblePosition, Math.max(0, adapter.getCount() - 1));
+                listView.setSelectionFromTop(targetPos, savedListTopOffset);
+            } else {
+                savedListScrollPath = currentNormalized;
+                savedListFirstVisiblePosition = 0;
+                savedListTopOffset = 0;
+            }
+            listView.setOnScrollListener(new AbsListView.OnScrollListener() {
+                @Override
+                public void onScrollStateChanged(AbsListView view, int scrollState) {
+                }
+
+                @Override
+                public void onScroll(AbsListView view, int firstVisibleItem, int visibleItemCount, int totalItemCount) {
+                    if (visibleItemCount == 0) {
+                        // Setting the listener reports position 0 before the first layout.
+                        return;
+                    }
+                    savedListScrollPath = currentNormalized;
+                    savedListFirstVisiblePosition = firstVisibleItem;
+                    View first = view.getChildAt(0);
+                    savedListTopOffset = first == null ? 0 : first.getTop() - view.getPaddingTop();
+                }
+            });
+            card.addView(listView, listParams);
+        }
         card.addView(remoteFilesSummaryView(), blockParams(dp(10)));
         if (shouldShowDownloadProgress()) {
             card.addView(receiveProgressContent(), blockParams(dp(8)));
@@ -638,7 +699,6 @@ final class ReceiveController {
         labels.addView(text(parentPath(remoteCurrentPath).isEmpty() ? "/" : displayRemotePath(parentPath(remoteCurrentPath)), 12, muted(), Typeface.NORMAL));
         row.addView(labels, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         row.addView(text("›", 22, muted(), Typeface.BOLD), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        row.setLayoutParams(blockParams(dp(6)));
         setControlEnabled(row, canClickRemoteAction());
         row.setOnClickListener(v -> {
             if (canClickRemoteAction()) {
@@ -648,98 +708,220 @@ final class ReceiveController {
         return row;
     }
 
-    private View remoteFileRow(HttpReceiver.RemoteFile file) {
-        String normalizedPath = normalizeRemotePath(file.path);
-        HttpReceiver.ReceivedTarget target = receivedTargets.get(normalizedPath);
-        boolean receivedMarkerVisible = ReceivedFileActionState.markerVisible(target != null);
-        boolean receivedActionsEnabled = ReceivedFileActionState.actionsEnabled(
-                target != null, receiveDownload != null, completionRefresh.isPending());
-        LinearLayout row = row();
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(10), dp(6), dp(10), dp(6));
-        row.setBackground(rounded(file.isDir ? Color.rgb(246, 250, 255) : Color.WHITE, dp(7), Color.rgb(226, 232, 240), 1));
+    private final class RemoteFileRowHolder {
+        final LinearLayout root;
+        final CheckBox checkBox;
+        final TextView icon;
+        final LinearLayout labels;
+        final TextView name;
+        final TextView detail;
+        final TextView available;
+        final Button more;
+        final TextView chevron;
+        final GradientDrawable dirBackground;
+        final GradientDrawable fileBackground;
+        HttpReceiver.RemoteFile boundFile;
+        String boundPath = "";
+        boolean binding;
 
-        CheckBox checkBox = new CheckBox(context());
-        checkBox.setChecked(isPathSelectedForDownload(normalizedPath));
-        remoteFileCheckboxes.put(normalizedPath, checkBox);
-        setControlEnabled(checkBox, canClickRemoteAction());
-        checkBox.setOnCheckedChangeListener((buttonView, isChecked) -> {
-            if (updatingRemoteSelectionViews) {
-                return;
-            }
-            if (!canClickRemoteAction()) {
-                return;
-            }
-            if (isChecked) {
-                excludedRemotePaths.remove(normalizedPath);
-                selectedRemotePaths.add(normalizedPath);
-            } else {
-                selectedRemotePaths.remove(normalizedPath);
-                if (hasSelectedParent(normalizedPath)) {
-                    excludedRemotePaths.add(normalizedPath);
+        RemoteFileRowHolder() {
+            dirBackground = rounded(Color.rgb(246, 250, 255), dp(7), Color.rgb(226, 232, 240), 1);
+            fileBackground = rounded(Color.WHITE, dp(7), Color.rgb(226, 232, 240), 1);
+
+            root = row();
+            root.setGravity(Gravity.CENTER_VERTICAL);
+            root.setPadding(dp(10), dp(6), dp(10), dp(6));
+
+            checkBox = new CheckBox(context());
+            checkBox.setOnCheckedChangeListener((buttonView, isChecked) -> {
+                if (binding || !canClickRemoteAction() || boundPath.isEmpty()) {
+                    return;
+                }
+                if (isChecked) {
+                    excludedRemotePaths.remove(boundPath);
+                    selectedRemotePaths.add(boundPath);
                 } else {
-                    excludedRemotePaths.remove(normalizedPath);
+                    selectedRemotePaths.remove(boundPath);
+                    if (hasSelectedParent(boundPath)) {
+                        excludedRemotePaths.add(boundPath);
+                    } else {
+                        excludedRemotePaths.remove(boundPath);
+                    }
                 }
-            }
-            updateRemoteSelectionViews();
-        });
-        row.addView(checkBox, new LinearLayout.LayoutParams(dp(42), dp(42)));
+                updateRemoteSelectionViews();
+            });
+            root.addView(checkBox, new LinearLayout.LayoutParams(dp(42), dp(42)));
 
-        TextView icon = text(file.isDir ? "📁" : "📄", 20, file.isDir ? Color.rgb(32, 101, 165) : muted(), Typeface.NORMAL);
-        icon.setGravity(Gravity.CENTER);
-        row.addView(icon, new LinearLayout.LayoutParams(dp(34), dp(42)));
+            icon = text("", 20, muted(), Typeface.NORMAL);
+            icon.setGravity(Gravity.CENTER);
+            root.addView(icon, new LinearLayout.LayoutParams(dp(34), dp(42)));
 
-        LinearLayout labels = column();
-        TextView name = text(baseName(normalizedPath), 13, file.isDir ? Color.rgb(32, 101, 165) : ink(), Typeface.BOLD);
-        name.setSingleLine(true);
-        labels.addView(name);
-        String detail = file.isDir ? string(R.string.folder) : formatBytes(file.size);
-        if (!file.linkTarget.isEmpty()) detail = file.size < 0 ? string(R.string.link_target_unavailable) : detail + " · " + string(R.string.symbolic_link);
-        if (!file.isDir && file.modifiedMs > 0) {
-            detail = detail + "  ·  " + formatTimestamp(file.modifiedMs);
-        }
-        labels.addView(text(detail, 12, muted(), Typeface.NORMAL));
-        row.addView(labels, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        if (!file.isDir && receivedMarkerVisible) {
-            View.OnClickListener open = v -> {
-                if (canUseReceivedFileActions()) {
-                    openReceivedFile(file, false);
-                }
-            };
-            icon.setOnClickListener(open);
-            icon.setContentDescription(string(R.string.open) + " " + baseName(normalizedPath));
-            icon.setClickable(true);
-            icon.setFocusable(true);
-            setControlEnabled(icon, receivedActionsEnabled);
-            labels.setOnClickListener(open);
-            labels.setContentDescription(string(R.string.open) + " " + baseName(normalizedPath));
-            labels.setClickable(true);
-            labels.setFocusable(true);
-            setControlEnabled(labels, receivedActionsEnabled);
-            TextView available = text("\u2713", 14, Color.rgb(32, 151, 102), Typeface.BOLD);
+            labels = column();
+            name = text("", 13, ink(), Typeface.BOLD);
+            name.setSingleLine(true);
+            labels.addView(name);
+            detail = text("", 12, muted(), Typeface.NORMAL);
+            labels.addView(detail);
+            root.addView(labels, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+            available = text("\u2713", 14, Color.rgb(32, 151, 102), Typeface.BOLD);
             available.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            row.addView(available);
-            Button more = quietTouchButton("\u22ee");
+            root.addView(available);
+
+            more = quietTouchButton("\u22ee");
             more.setContentDescription(string(R.string.received_file_actions));
             more.setOnClickListener(v -> {
-                if (canUseReceivedFileActions()) {
-                    showReceivedFileMenu(more, file);
+                if (boundFile != null && canUseReceivedFileActions()) {
+                    showReceivedFileMenu(more, boundFile);
                 }
             });
-            setControlEnabled(more, receivedActionsEnabled);
-            row.addView(more, new LinearLayout.LayoutParams(dp(42), dp(42)));
+            root.addView(more, new LinearLayout.LayoutParams(dp(42), dp(42)));
+
+            chevron = text("›", 22, Color.rgb(32, 101, 165), Typeface.BOLD);
+            root.addView(chevron, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            View.OnClickListener openListener = v -> {
+                if (boundFile != null && !boundFile.isDir && canUseReceivedFileActions()) {
+                    openReceivedFile(boundFile, false);
+                }
+            };
+            icon.setOnClickListener(openListener);
+            labels.setOnClickListener(openListener);
+            root.setOnClickListener(v -> {
+                if (boundFile != null && boundFile.isDir && canClickRemoteAction()) {
+                    browseRemotePath(boundPath);
+                }
+            });
+            root.setTag(this);
         }
-        if (file.isDir) {
-            row.addView(text("›", 22, Color.rgb(32, 101, 165), Typeface.BOLD), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        }
-        row.setLayoutParams(blockParams(dp(6)));
-        setControlEnabled(row, canClickRemoteAction());
-        row.setOnClickListener(v -> {
-            if (file.isDir && canClickRemoteAction()) {
-                browseRemotePath(normalizedPath);
+
+        void bind(HttpReceiver.RemoteFile file) {
+            binding = true;
+            try {
+                String normalizedPath = normalizeRemotePath(file.path);
+                boundFile = file;
+                boundPath = normalizedPath;
+                boolean canAct = canClickRemoteAction();
+                HttpReceiver.ReceivedTarget target = file.isDir ? null : receivedTargets.get(normalizedPath);
+                boolean receivedMarkerVisible = !file.isDir && ReceivedFileActionState.markerVisible(target != null);
+                boolean receivedActionsEnabled = ReceivedFileActionState.actionsEnabled(
+                        target != null, receiveDownload != null, completionRefresh.isPending());
+
+                root.setBackground(file.isDir ? dirBackground : fileBackground);
+                setControlEnabled(root, canAct);
+                // Only folders react to a tap on the row itself; a file row would be a dead stop.
+                root.setClickable(file.isDir);
+                root.setFocusable(file.isDir);
+
+                String displayName = baseName(normalizedPath);
+                checkBox.setChecked(isPathSelectedForDownload(normalizedPath));
+                checkBox.setContentDescription(displayName);
+                setControlEnabled(checkBox, canAct);
+
+                icon.setText(file.isDir ? "📁" : "📄");
+                icon.setTextColor(file.isDir ? Color.rgb(32, 101, 165) : muted());
+                name.setText(displayName);
+                name.setTextColor(file.isDir ? Color.rgb(32, 101, 165) : ink());
+
+                String detailText = file.isDir ? string(R.string.folder) : formatBytes(file.size);
+                if (!file.linkTarget.isEmpty()) {
+                    detailText = file.size < 0
+                            ? string(R.string.link_target_unavailable)
+                            : detailText + " · " + string(R.string.symbolic_link);
+                }
+                if (!file.isDir && file.modifiedMs > 0) {
+                    detailText = detailText + "  ·  " + formatTimestamp(file.modifiedMs);
+                }
+                detail.setText(detailText);
+
+                if (receivedMarkerVisible) {
+                    String openDescription = string(R.string.open) + " " + displayName;
+                    icon.setContentDescription(openDescription);
+                    icon.setClickable(true);
+                    icon.setFocusable(true);
+                    setControlEnabled(icon, receivedActionsEnabled);
+                    labels.setContentDescription(openDescription);
+                    labels.setClickable(true);
+                    labels.setFocusable(true);
+                    setControlEnabled(labels, receivedActionsEnabled);
+                    available.setVisibility(View.VISIBLE);
+                    more.setVisibility(View.VISIBLE);
+                    setControlEnabled(more, receivedActionsEnabled);
+                } else {
+                    icon.setContentDescription(null);
+                    icon.setClickable(false);
+                    icon.setFocusable(false);
+                    icon.setEnabled(true);
+                    icon.setAlpha(1.0f);
+                    labels.setContentDescription(null);
+                    labels.setClickable(false);
+                    labels.setFocusable(false);
+                    labels.setEnabled(true);
+                    labels.setAlpha(1.0f);
+                    available.setVisibility(View.GONE);
+                    more.setVisibility(View.GONE);
+                }
+                chevron.setVisibility(file.isDir ? View.VISIBLE : View.GONE);
+            } finally {
+                binding = false;
             }
-        });
-        return row;
+        }
+    }
+
+    private final class RemoteFilesAdapter extends BaseAdapter {
+        private static final int TYPE_PARENT = 0;
+        private static final int TYPE_ENTRY = 1;
+
+        private final List<HttpReceiver.RemoteFile> items;
+        private final boolean showParent;
+
+        RemoteFilesAdapter(List<HttpReceiver.RemoteFile> items, boolean showParent) {
+            this.items = items;
+            this.showParent = showParent;
+        }
+
+        @Override
+        public int getCount() {
+            return items.size() + (showParent ? 1 : 0);
+        }
+
+        @Override
+        public Object getItem(int position) {
+            if (showParent && position == 0) {
+                return null;
+            }
+            return items.get(showParent ? position - 1 : position);
+        }
+
+        @Override
+        public long getItemId(int position) {
+            return position;
+        }
+
+        @Override
+        public int getViewTypeCount() {
+            return 2;
+        }
+
+        @Override
+        public int getItemViewType(int position) {
+            return (showParent && position == 0) ? TYPE_PARENT : TYPE_ENTRY;
+        }
+
+        @Override
+        public View getView(int position, View convertView, ViewGroup parent) {
+            if (getItemViewType(position) == TYPE_PARENT) {
+                return convertView != null ? convertView : parentDirectoryRow();
+            }
+            RemoteFileRowHolder holder;
+            if (convertView != null && convertView.getTag() instanceof RemoteFileRowHolder) {
+                holder = (RemoteFileRowHolder) convertView.getTag();
+            } else {
+                holder = new RemoteFileRowHolder();
+            }
+            holder.bind(items.get(showParent ? position - 1 : position));
+            return holder.root;
+        }
     }
 
     private void showReceivedFileMenu(View anchor, HttpReceiver.RemoteFile file) {
@@ -839,7 +1021,11 @@ final class ReceiveController {
     private void removeReceivedTarget(String normalizedPath) {
         receivedTargets.remove(normalizedPath);
         host.toast(R.string.toast_received_file_unavailable);
-        host.requestRender();
+        if (remoteFilesAdapter != null) {
+            remoteFilesAdapter.notifyDataSetChanged();
+        } else {
+            host.requestRender();
+        }
     }
 
     private boolean canUseReceivedFileActions() {
@@ -866,14 +1052,20 @@ final class ReceiveController {
         String checkedTree = treeSnapshot(tree);
         String checkedSaveLabel = saveLocationLabel;
         Context checkContext = applicationContext();
+        boolean retry = ReceivedTargetRefresh.shouldRetry(
+                completionRefreshToken != 0L, downloadFinishedAtMs, System.currentTimeMillis());
         new Thread(() -> {
             Map<String, HttpReceiver.ReceivedTarget> checked;
             RuntimeException resolutionFailure = null;
             try {
-                checked = ReceivedTargetRefresh.collect(
-                        candidatePaths.size(),
-                        () -> HttpReceiver.findReceivedTargets(checkContext, tree, snapshot),
-                        Thread::sleep);
+                if (retry) {
+                    checked = ReceivedTargetRefresh.collect(
+                            candidatePaths.size(),
+                            () -> HttpReceiver.findReceivedTargets(checkContext, tree, snapshot),
+                            Thread::sleep);
+                } else {
+                    checked = HttpReceiver.findReceivedTargets(checkContext, tree, snapshot);
+                }
             } catch (RuntimeException error) {
                 checked = Collections.emptyMap();
                 resolutionFailure = error;
@@ -907,9 +1099,13 @@ final class ReceiveController {
                     boolean completed = completionRefresh.finish(completionRefreshToken);
                     if (completed) {
                         host.refreshForegroundService();
-                    }
-                    if (completed || updated) {
                         host.requestRender();
+                    } else if (updated) {
+                        if (remoteFilesAdapter != null) {
+                            remoteFilesAdapter.notifyDataSetChanged();
+                        } else {
+                            host.requestRender();
+                        }
                     }
                 }
             });
@@ -1021,13 +1217,8 @@ final class ReceiveController {
     }
 
     private void updateRemoteSelectionViews() {
-        updatingRemoteSelectionViews = true;
-        try {
-            for (Map.Entry<String, CheckBox> entry : remoteFileCheckboxes.entrySet()) {
-                entry.getValue().setChecked(isPathSelectedForDownload(entry.getKey()));
-            }
-        } finally {
-            updatingRemoteSelectionViews = false;
+        if (remoteFilesAdapter != null) {
+            remoteFilesAdapter.notifyDataSetChanged();
         }
         if (remoteFilesSummaryTextView != null) {
             remoteFilesSummaryTextView.setText(selectionSummaryText());
@@ -1055,8 +1246,11 @@ final class ReceiveController {
 
     private SelectionSummary selectedRemoteSummary() {
         SelectionSummary summary = new SelectionSummary();
-        for (HttpReceiver.RemoteFile file : selectedRemoteFiles()) {
-            if (!file.isDir) {
+        if (selectedRemotePaths.isEmpty()) {
+            return summary;
+        }
+        for (HttpReceiver.RemoteFile file : remoteFiles) {
+            if (!file.isDir && isPathSelectedForDownload(file.path)) {
                 summary.files++;
                 summary.bytes += Math.max(0, file.size);
             }
@@ -1068,7 +1262,7 @@ final class ReceiveController {
         return canClickRemoteAction()
                 && "connected".equals(receiveConnectionState())
                 && !remoteCurrentPathMissing
-                && !currentDirectoryFiles().isEmpty();
+                && hasCurrentDirectoryFiles();
     }
 
     private boolean shouldShowDownloadProgress() {
@@ -1232,6 +1426,9 @@ final class ReceiveController {
             return;
         }
         remoteCurrentPath = normalizeRemotePath(path);
+        savedListScrollPath = remoteCurrentPath;
+        savedListFirstVisiblePosition = 0;
+        savedListTopOffset = 0;
         remoteListStatus = remoteFiles.isEmpty() ? "No remote files" : "Remote list ready";
         host.requestRender();
         refreshReceivedTargets(receiveRunId, remoteCurrentPath);
@@ -1297,48 +1494,11 @@ final class ReceiveController {
     }
 
     private boolean isPathSelectedForDownload(String path) {
-        String normalized = normalizeRemotePath(path);
-        int selectedRank = longestPathRuleMatch(normalized, selectedRemotePaths);
-        if (selectedRank < 0) {
-            return false;
-        }
-        int excludedRank = longestPathRuleMatch(normalized, excludedRemotePaths);
-        return excludedRank < 0 || selectedRank > excludedRank;
+        return RemoteSelectionRules.isSelected(path, selectedRemotePaths, excludedRemotePaths);
     }
 
     private boolean hasSelectedParent(String path) {
-        String parent = parentPath(path);
-        return !parent.equals(normalizeRemotePath(path)) && longestPathRuleMatch(parent, selectedRemotePaths) >= 0;
-    }
-
-    private int longestPathRuleMatch(String path, Set<String> rules) {
-        String normalized = normalizeRemotePath(path);
-        int best = -1;
-        for (String rule : rules) {
-            String item = normalizeRemotePath(rule);
-            if (item.isEmpty()) {
-                best = Math.max(best, 0);
-                continue;
-            }
-            if (normalized.equals(item) || normalized.startsWith(item + "/")) {
-                best = Math.max(best, pathRuleRank(item));
-            }
-        }
-        return best;
-    }
-
-    private int pathRuleRank(String path) {
-        String normalized = normalizeRemotePath(path);
-        if (normalized.isEmpty()) {
-            return 0;
-        }
-        int rank = 1;
-        for (int i = 0; i < normalized.length(); i++) {
-            if (normalized.charAt(i) == '/') {
-                rank++;
-            }
-        }
-        return rank + 1;
+        return RemoteSelectionRules.hasSelectedParent(path, selectedRemotePaths);
     }
 
     private void selectVisibleRemoteFiles() {
@@ -1368,21 +1528,39 @@ final class ReceiveController {
         updateRemoteSelectionViews();
     }
 
-    private List<HttpReceiver.RemoteFile> currentDirectoryFiles() {
-        List<HttpReceiver.RemoteFile> files = new ArrayList<>();
+    private boolean hasCurrentDirectoryFiles() {
         String current = normalizeRemotePath(remoteCurrentPath);
+        if (current.isEmpty()) {
+            return !remoteFiles.isEmpty();
+        }
+        String prefix = current + "/";
         for (HttpReceiver.RemoteFile file : remoteFiles) {
             String path = normalizeRemotePath(file.path);
-            if (current.isEmpty() || path.equals(current) || path.startsWith(current + "/")) {
-                files.add(file);
+            if (path.equals(current) || path.startsWith(prefix)) {
+                return true;
             }
         }
-        return files;
+        return false;
+    }
+
+    private void invalidateRemoteFilesCache(boolean resetScroll) {
+        remoteFilesRevision++;
+        cachedVisibleRevision = -1L;
+        cachedVisiblePath = null;
+        cachedVisibleRemoteFiles = Collections.emptyList();
+        if (resetScroll) {
+            savedListScrollPath = null;
+            savedListFirstVisiblePosition = 0;
+            savedListTopOffset = 0;
+        }
     }
 
     private List<HttpReceiver.RemoteFile> visibleRemoteFiles() {
-        Map<String, HttpReceiver.RemoteFile> visible = new LinkedHashMap<>();
         String current = normalizeRemotePath(remoteCurrentPath);
+        if (cachedVisibleRevision == remoteFilesRevision && current.equals(cachedVisiblePath)) {
+            return cachedVisibleRemoteFiles;
+        }
+        Map<String, HttpReceiver.RemoteFile> visible = new LinkedHashMap<>();
         for (HttpReceiver.RemoteFile file : remoteFiles) {
             String path = normalizeRemotePath(file.path);
             if (path.isEmpty() || path.equals(current)) {
@@ -1404,14 +1582,31 @@ final class ReceiveController {
                 }
             }
         }
-        List<HttpReceiver.RemoteFile> sorted = new ArrayList<>(visible.values());
-        Collections.sort(sorted, (left, right) -> {
-            if (left.isDir != right.isDir) {
-                return left.isDir ? -1 : 1;
+        List<Map.Entry<String, HttpReceiver.RemoteFile>> entries = new ArrayList<>(visible.entrySet());
+        entries.sort((left, right) -> {
+            HttpReceiver.RemoteFile leftFile = left.getValue();
+            HttpReceiver.RemoteFile rightFile = right.getValue();
+            if (leftFile.isDir != rightFile.isDir) {
+                return leftFile.isDir ? -1 : 1;
             }
-            return baseName(left.path).compareToIgnoreCase(baseName(right.path));
+            return baseNameOfNormalized(left.getKey()).compareToIgnoreCase(baseNameOfNormalized(right.getKey()));
         });
+        List<HttpReceiver.RemoteFile> sorted = new ArrayList<>(entries.size());
+        for (Map.Entry<String, HttpReceiver.RemoteFile> entry : entries) {
+            sorted.add(entry.getValue());
+        }
+        cachedVisiblePath = current;
+        cachedVisibleRevision = remoteFilesRevision;
+        cachedVisibleRemoteFiles = sorted;
         return sorted;
+    }
+
+    private static String baseNameOfNormalized(String normalizedPath) {
+        if (normalizedPath.isEmpty()) {
+            return "/";
+        }
+        int slash = normalizedPath.lastIndexOf('/');
+        return slash >= 0 ? normalizedPath.substring(slash + 1) : normalizedPath;
     }
 
     private boolean isDescendantOf(String path, String parent) {
@@ -1429,18 +1624,11 @@ final class ReceiveController {
     }
 
     private String parentPath(String path) {
-        String normalized = normalizeRemotePath(path);
-        int slash = normalized.lastIndexOf('/');
-        return slash <= 0 ? "" : normalized.substring(0, slash);
+        return RemoteSelectionRules.parentPath(path);
     }
 
     private String baseName(String path) {
-        String normalized = normalizeRemotePath(path);
-        if (normalized.isEmpty()) {
-            return "/";
-        }
-        int slash = normalized.lastIndexOf('/');
-        return slash >= 0 ? normalized.substring(slash + 1) : normalized;
+        return RemoteSelectionRules.baseName(path);
     }
 
     private String displayRemotePath(String path) {
@@ -1449,14 +1637,7 @@ final class ReceiveController {
     }
 
     private String normalizeRemotePath(String path) {
-        String clean = path == null ? "" : path.trim().replace('\\', '/');
-        while (clean.startsWith("/")) {
-            clean = clean.substring(1);
-        }
-        while (clean.endsWith("/") && clean.length() > 1) {
-            clean = clean.substring(0, clean.length() - 1);
-        }
-        return ".".equals(clean) ? "" : clean;
+        return RemoteSelectionRules.normalizePath(path);
     }
 
     private View passwordField() {
@@ -1688,6 +1869,7 @@ final class ReceiveController {
         remoteCurrentPath = "";
         remoteCurrentPathMissing = false;
         remoteFiles.clear();
+        invalidateRemoteFilesCache(true);
         selectedRemotePaths.clear();
         excludedRemotePaths.clear();
         remoteFileCount = 0;
@@ -1870,6 +2052,7 @@ final class ReceiveController {
         remoteCurrentPathMissing = false;
         if (replaceAll) {
             remoteFiles.clear();
+            invalidateRemoteFilesCache(true);
             remoteFileCount = 0;
             remoteDirCount = 0;
             remoteTotalBytes = 0;
@@ -1890,6 +2073,7 @@ final class ReceiveController {
                     if (replaceAll) {
                         remoteFiles.clear();
                         remoteFiles.addAll(files);
+                        invalidateRemoteFilesCache(true);
                     } else {
                         List<String> refreshedPaths = new ArrayList<>();
                         refreshedPaths.add(targetPath);
@@ -1947,6 +2131,7 @@ final class ReceiveController {
         }
         remoteFiles.clear();
         remoteFiles.addAll(merged.values());
+        invalidateRemoteFilesCache(false);
     }
 
     private boolean isUnderAnyRefreshPath(String path, List<String> refreshedPaths) {
@@ -2000,7 +2185,7 @@ final class ReceiveController {
         if (!ensureDefaultSavePermission()) {
             return;
         }
-        if (currentDirectoryFiles().isEmpty() && paths.size() == 1 && normalizeRemotePath(paths.get(0)).equals(normalizeRemotePath(remoteCurrentPath))) {
+        if (!hasCurrentDirectoryFiles() && paths.size() == 1 && normalizeRemotePath(paths.get(0)).equals(normalizeRemotePath(remoteCurrentPath))) {
             host.toast(R.string.toast_no_remote_files);
             return;
         }
@@ -2538,9 +2723,9 @@ final class ReceiveController {
     }
 
     private String formatTimestamp(long epochMillis) {
-        return java.time.Instant.ofEpochMilli(epochMillis)
-                .atZone(java.time.ZoneId.systemDefault())
-                .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
+        return Instant.ofEpochMilli(epochMillis)
+                .atZone(ZoneId.systemDefault())
+                .format(TIMESTAMP_FORMATTER);
     }
 
     private static final class SelectionSummary {

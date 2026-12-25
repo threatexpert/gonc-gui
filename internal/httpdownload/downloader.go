@@ -1239,9 +1239,11 @@ func filterFiles(files []FileInfo, includePaths []string, excludePaths []string)
 		return files
 	}
 
-	var filtered []FileInfo
+	includeSet := pathSetMap(include)
+	excludeSet := pathSetMap(exclude)
+	filtered := make([]FileInfo, 0, len(files))
 	for _, file := range files {
-		if shouldIncludePath(normalizeRemotePath(file.Path), include, exclude) {
+		if shouldIncludePathInSet(normalizeRemotePath(file.Path), includeSet, excludeSet) {
 			filtered = append(filtered, file)
 		}
 	}
@@ -1250,6 +1252,7 @@ func filterFiles(files []FileInfo, includePaths []string, excludePaths []string)
 
 func normalizePathSet(paths []string) []string {
 	normalized := make([]string, 0, len(paths))
+	seen := make(map[string]struct{}, len(paths))
 	for _, item := range paths {
 		cleaned := normalizeRemotePath(item)
 		if cleaned != "" {
@@ -1257,53 +1260,71 @@ func normalizePathSet(paths []string) []string {
 			if cleaned == "" {
 				cleaned = "/"
 			}
-			normalized = appendUniquePath(normalized, cleaned)
+			if _, ok := seen[cleaned]; !ok {
+				seen[cleaned] = struct{}{}
+				normalized = append(normalized, cleaned)
+			}
 		}
 	}
 	return normalized
 }
 
-func appendUniquePath(paths []string, item string) []string {
-	for _, existing := range paths {
-		if existing == item {
-			return paths
-		}
+func pathSetMap(paths []string) map[string]struct{} {
+	if len(paths) == 0 {
+		return nil
 	}
-	return append(paths, item)
+	set := make(map[string]struct{}, len(paths))
+	for _, item := range paths {
+		set[item] = struct{}{}
+	}
+	return set
 }
 
 func shouldIncludePath(filePath string, include, exclude []string) bool {
-	includeRank := longestPathMatch(filePath, include)
+	return shouldIncludePathInSet(filePath, pathSetMap(include), pathSetMap(exclude))
+}
+
+func shouldIncludePathInSet(filePath string, include, exclude map[string]struct{}) bool {
+	includeRank := longestPathMatchInSet(filePath, include)
 	if len(include) > 0 && includeRank < 0 {
 		return false
 	}
 	if len(include) == 0 {
 		includeRank = 0
 	}
-	excludeRank := longestPathMatch(filePath, exclude)
+	excludeRank := longestPathMatchInSet(filePath, exclude)
 	return excludeRank < 0 || includeRank > excludeRank
 }
 
 func longestPathMatch(filePath string, paths []string) int {
+	return longestPathMatchInSet(filePath, pathSetMap(paths))
+}
+
+func longestPathMatchInSet(filePath string, paths map[string]struct{}) int {
+	if len(paths) == 0 {
+		return -1
+	}
 	filePath = strings.TrimRight(normalizeRemotePath(filePath), "/")
 	if filePath == "" {
 		filePath = "/"
 	}
-	best := -1
-	for _, item := range paths {
-		if item == "/" {
-			if best < 0 {
-				best = 0
+	if filePath != "/" {
+		candidate := filePath
+		for {
+			if _, ok := paths[candidate]; ok {
+				return strings.Count(candidate, "/") + 1
 			}
-			continue
-		}
-		if filePath == item || strings.HasPrefix(filePath, item+"/") {
-			if rank := strings.Count(item, "/") + 1; rank > best {
-				best = rank
+			slash := strings.LastIndexByte(candidate, '/')
+			if slash <= 0 {
+				break
 			}
+			candidate = candidate[:slash]
 		}
 	}
-	return best
+	if _, ok := paths["/"]; ok {
+		return 0
+	}
+	return -1
 }
 
 func dropRootDirectoryEntries(files []FileInfo) []FileInfo {
