@@ -6,7 +6,7 @@ require (
 	git.sr.ht/~jackmordaunt/go-toast/v2 v2.0.3
 	github.com/go-ole/go-ole v1.3.0
 	github.com/kbinani/screenshot v0.0.0-20250624051815-089614a94018
-	github.com/klauspost/compress v1.20.1
+	github.com/klauspost/compress v1.20.5
 	github.com/lxn/win v0.0.0-20210218163916-a377121e959e
 	github.com/threatexpert/flowrelay v1.0.5
 	github.com/threatexpert/gonc/v2 v2.6.20
