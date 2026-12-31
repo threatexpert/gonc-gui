@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/zeebo/blake3"
@@ -248,13 +249,22 @@ func TestDownloaderSparseRepairThresholdIgnoresMissingTail(t *testing.T) {
 		content[i] = byte(i % 251)
 	}
 	modTime := time.Date(2026, 7, 4, 13, 0, 0, 0, time.UTC)
-	localSize := 3 * blockSize
+	localSize := 3*blockSize + 97
+	var manifests atomic.Int32
+	waiting := make(chan struct{}, 1)
 	var ranges []string
 	var fullDownloads int
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.Header.Get("Accept"), "application/json") {
 			if r.URL.Query().Get("manifest") == "blake3" {
+				manifests.Add(1)
+				// Simulate a legacy sender that buffers the entire response.
+				select {
+				case <-waiting:
+				case <-time.After(5 * time.Second):
+					t.Error("waiting stage never became visible")
+				}
 				if r.URL.Query().Get("limit_size") != "" {
 					writeBlake3ManifestLimited(t, w, "/file.bin", content, modTime, blockSize, localSize)
 					return
@@ -276,10 +286,10 @@ func TestDownloaderSparseRepairThresholdIgnoresMissingTail(t *testing.T) {
 				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", 0, blockSize-1, len(content)))
 				w.WriteHeader(http.StatusPartialContent)
 				_, _ = w.Write(content[:blockSize])
-			case fmt.Sprintf("bytes=%d-%d", localSize, len(content)-1):
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", localSize, len(content)-1, len(content)))
+			case fmt.Sprintf("bytes=%d-%d", 3*blockSize, len(content)-1):
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", 3*blockSize, len(content)-1, len(content)))
 				w.WriteHeader(http.StatusPartialContent)
-				_, _ = w.Write(content[localSize:])
+				_, _ = w.Write(content[3*blockSize:])
 			default:
 				t.Fatalf("unexpected Range = %q", rangeHeader)
 			}
@@ -307,7 +317,15 @@ func TestDownloaderSparseRepairThresholdIgnoresMissingTail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := downloader.Start(context.Background(), nil); err != nil {
+	var checks []Event
+	if err := downloader.Start(context.Background(), func(event Event) {
+		if event.Type == "verification" {
+			checks = append(checks, event)
+			if event.CheckStage == "remote" && event.CheckTotal == 0 {
+				waiting <- struct{}{}
+			}
+		}
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -318,9 +336,34 @@ func TestDownloaderSparseRepairThresholdIgnoresMissingTail(t *testing.T) {
 	if string(data) != string(content) {
 		t.Fatalf("downloaded content mismatch")
 	}
+	if manifests.Load() != 1 {
+		t.Fatalf("got %d manifests, want one limited request", manifests.Load())
+	}
+	var stages []string
+	var previous Event
+	for _, event := range checks {
+		if event.CurrentFile != "/file.bin" || event.DoneBytes != 0 {
+			t.Fatalf("wrong file or transfer counter: %+v", event)
+		}
+		if previous.CheckStage != event.CheckStage {
+			stages = append(stages, event.CheckStage)
+		} else if event.CheckedBytes < previous.CheckedBytes {
+			t.Fatal("verification regressed")
+		}
+		if event.CheckStage == "local" && event.CheckedBytes == 0 && previous.CheckedBytes != 4*blockSize {
+			t.Fatalf("remote verification ended at %+v", previous)
+		}
+		if event.CheckStage == "done" && (previous.CheckedBytes != 3*blockSize || previous.CheckedBytes != previous.CheckTotal) {
+			t.Fatalf("local verification ended at %+v", previous)
+		}
+		previous = event
+	}
+	if !reflect.DeepEqual(stages, []string{"remote", "local", "done"}) {
+		t.Fatalf("stages = %v", stages)
+	}
 	wantRanges := []string{
 		fmt.Sprintf("bytes=%d-%d", 0, blockSize-1),
-		fmt.Sprintf("bytes=%d-%d", localSize, len(content)-1),
+		fmt.Sprintf("bytes=%d-%d", 3*blockSize, len(content)-1),
 	}
 	if !reflect.DeepEqual(ranges, wantRanges) {
 		t.Fatalf("range requests = %v, want %v", ranges, wantRanges)
@@ -724,5 +767,132 @@ func writeBlake3ManifestLimited(t *testing.T, w http.ResponseWriter, remotePath 
 		sum := blake3.Sum256(content[offset:end])
 		_, _ = fmt.Fprintf(w, `{"type":"block","index":%d,"offset":%d,"size":%d,"hash":%q}`+"\n",
 			index, offset, end-offset, hex.EncodeToString(sum[:]))
+	}
+}
+
+func TestPlanRepairCancelDuringLocalCheck(t *testing.T) {
+	const size = minManifestBlockSize
+	path := filepath.Join(t.TempDir(), "cancel.bin")
+	if err := os.WriteFile(path, make([]byte, 2*size), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := &blake3Manifest{Size: 2 * size, BlockSize: size, Blocks: []blake3Block{{Size: size}, {Index: 1, Offset: size, Size: size}}}
+	progress := verificationProgress{stage: "remote", last: time.Now(), sink: func(e Event) {
+		if e.CheckStage == "local" {
+			cancel()
+		}
+	}}
+	if _, err := planRepair(ctx, path, m.Size, m, &progress); err != context.Canceled {
+		t.Fatalf("cancelled check returned %v", err)
+	}
+}
+
+func TestVerificationProgressDelayAndThrottle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var events []Event
+		sink := func(e Event) { events = append(events, e) }
+		for range 100 {
+			p := newVerificationProgress("small", sink)
+			p.update("remote", 1, 1)
+			p.update("local", 0, 1)
+			p.update("local", 1, 1)
+			p.update("done", 0, 0)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if len(events) != 0 {
+			t.Fatalf("fast checks produced %d events", len(events))
+		}
+
+		p := newVerificationProgress("slow", sink)
+		p.update("remote", 1, 10)
+		time.Sleep(verificationInterval)
+		synctest.Wait()
+		p.update("remote", 2, 10)
+		if len(events) != 1 || events[0].CheckedBytes != 1 || events[0].CheckTotal != 10 {
+			t.Fatalf("unexpected first snapshot: %+v", events)
+		}
+		time.Sleep(verificationInterval)
+		p.update("remote", 3, 10)
+		p.update("done", 0, 0)
+		p.update("done", 0, 0)
+		if len(events) != 3 || events[1].CheckedBytes != 3 || events[2].CheckStage != "done" {
+			t.Fatalf("unexpected events: %+v", events)
+		}
+	})
+}
+
+func TestFullDownloadReasonAndVerificationCleanup(t *testing.T) {
+	const blockSize = minManifestBlockSize
+	for _, reason := range []string{"full-size", "full-manifest", "full-range-unsupported", "full-read"} {
+		t.Run(reason, func(t *testing.T) {
+			content := make([]byte, 3*blockSize)
+			modTime := time.Unix(1700000000, 0)
+			root := t.TempDir()
+			path := filepath.Join(root, "file.bin")
+			local := content
+			if reason == "full-read" {
+				local = content[:2*blockSize]
+			}
+			if err := os.WriteFile(path, local, 0600); err != nil {
+				t.Fatal(err)
+			}
+			content[0] = 1
+			if reason == "full-size" {
+				content[blockSize] = 1
+			}
+			var manifests, full, ranges atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Has("manifest") {
+					manifests.Add(1)
+					switch reason {
+					case "full-manifest":
+						w.WriteHeader(http.StatusNotFound)
+					case "full-read":
+						fmt.Fprintln(w, "{\"type\":\"manifest_read_error\"}")
+					default:
+						writeBlake3Manifest(t, w, "/file.bin", content, modTime, blockSize)
+					}
+					return
+				}
+				if r.Header.Get("Range") != "" {
+					ranges.Add(1)
+					w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+					return
+				}
+				full.Add(1)
+				w.Write(content)
+			}))
+			defer server.Close()
+			d, err := New(Config{ServerURL: server.URL, SaveDir: root, Resume: true, MaxAttempts: 1, CachedFiles: []FileInfo{{Path: "/file.bin", Size: int64(len(content)), ModTime: modTime}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stages []string
+			err = d.Start(context.Background(), func(e Event) {
+				if e.Type == "verification" {
+					stages = append(stages, e.CheckStage)
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(stages) < 2 || !reflect.DeepEqual(stages[len(stages)-2:], []string{reason, "done"}) {
+				t.Fatalf("stages %v", stages)
+			}
+			var wantRanges int32
+			if reason == "full-range-unsupported" {
+				wantRanges = 1
+			}
+			if manifests.Load() != 1 || full.Load() != 1 || ranges.Load() != wantRanges {
+				t.Fatalf("manifest=%d full=%d range=%d", manifests.Load(), full.Load(), ranges.Load())
+			}
+			got, err := os.ReadFile(path)
+			if err != nil || !reflect.DeepEqual(got, content) {
+				t.Fatalf("full file mismatch: %v", err)
+			}
+		})
 	}
 }

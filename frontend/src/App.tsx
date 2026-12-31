@@ -140,6 +140,10 @@ type DownloadEvent = {
   message: string;
   time: string;
   clientTaskId?: number;
+  currentFile?: string;
+  checkStage?: 'remote' | 'local' | 'done' | 'full-size' | 'full-ranges' | 'full-manifest' | 'full-read' | 'full-range-unsupported';
+  checkedBytes?: number;
+  checkTotal?: number;
   totalFiles?: number;
   doneFiles?: number;
   totalDirs?: number;
@@ -487,6 +491,14 @@ const text = {
     localFileUnavailable: '本地文件不可用：',
     noSelection: '请先勾选要下载的文件或目录。',
     downloadFailed: '下载失败：',
+    waitingManifest: '发送端正在读取文件并计算哈希',
+    fullManifest: '分块清单不可用，正在全量下载',
+    fullRead: '发送端校验时读取失败，正在全量下载',
+    fullRangeUnsupported: '分段请求不可用，正在全量下载',
+    remoteCheck: '发送端正在校验',
+    localCheck: '正在校验本机文件',
+    fullRanges: '差异区段数超过上限，正在全量下载',
+    fullSize: '差异超过文件大小的一半，正在全量下载',
     downloadWarning: '有告警',
     downloadWarningTitle: '下载遇到告警，点击查看日志',
     noList: '尚未读取目录',
@@ -817,6 +829,14 @@ const text = {
     localFileUnavailable: 'Local file unavailable:',
     noSelection: 'Select files or folders to download first.',
     downloadFailed: 'Download failed:',
+    waitingManifest: 'Sender is reading and hashing the file',
+    fullManifest: 'Block list unavailable, downloading the full file',
+    fullRead: 'Sender read failed during verification, downloading the full file',
+    fullRangeUnsupported: 'Range request unavailable, downloading the full file',
+    remoteCheck: 'Checking remote file',
+    localCheck: 'Checking local file',
+    fullRanges: 'Downloading full file because the range count exceeds the limit',
+    fullSize: 'Downloading full file because over half the file differs',
     downloadWarning: 'Warning',
     downloadWarningTitle: 'Download warning. Click to view logs',
     noList: 'No list loaded',
@@ -1165,6 +1185,7 @@ function App() {
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [excludedPaths, setExcludedPaths] = useState<Set<string>>(new Set());
   const [downloadError, setDownloadError] = useState('');
+  const [fileChecks, setFileChecks] = useState<Map<string, DownloadEvent>>(new Map());
   const [downloadProgress, setDownloadProgress] = useState<DownloadEvent | null>(null);
   const [downloadWarning, setDownloadWarning] = useState<DownloadWarning | null>(null);
   const [downloadMode, setDownloadMode] = useState<DownloadMode>('resume');
@@ -1745,6 +1766,19 @@ function App() {
         return;
       }
       const terminal = event.type === 'status' && (event.message.includes('download complete') || event.message.includes('download finished') || event.level === 'error');
+      if (event.type === 'verification' && event.currentFile) {
+        const path = event.currentFile;
+        setFileChecks(current => {
+          const next = new Map(current);
+          if (event.checkStage === 'done') {
+            next.delete(path);
+          } else {
+            next.set(path, event);
+          }
+          return next;
+        });
+        return;
+      }
       if (event.type === 'progress') {
         setDownloadProgress(event);
         SetTaskbarProgress(event.doneBytes || 0, event.totalBytes || 0).catch(() => undefined);
@@ -1756,6 +1790,7 @@ function App() {
       }
       if (event.type === 'status') {
         if (terminal) {
+          setFileChecks(new Map());
           setDownloadWarning(null);
           if (event.level === 'error') {
             setDownloadError(`${t.downloadFailed} ${localizeError(event.message)}`);
@@ -2001,6 +2036,7 @@ function App() {
       return null;
     }
     receivedCheckGeneration.current += 1;
+    setFileChecks(new Map());
     receivedDownloadTaskId.current += 1;
     const taskId = receivedDownloadTaskId.current;
     receivedDownloadActive.current = true;
@@ -2026,6 +2062,7 @@ function App() {
 
   function resetReceivedDownloadStateForNewConnection() {
     receivedCheckGeneration.current += 1;
+    setFileChecks(new Map());
     receivedDownloadTaskId.current += 1;
     receivedDownloadActive.current = false;
     setReceivedDownloadActiveState(false);
@@ -3632,6 +3669,30 @@ function App() {
                 </button>
               )}
             </div>
+            {Array.from(fileChecks, ([path, check]) => {
+              const total = check.checkTotal || 0;
+              const done = check.checkedBytes || 0;
+              const stages = {
+                remote: total ? t.remoteCheck : t.waitingManifest,
+                local: t.localCheck,
+                'full-size': t.fullSize,
+                'full-ranges': t.fullRanges,
+                'full-manifest': t.fullManifest,
+                'full-read': t.fullRead,
+                'full-range-unsupported': t.fullRangeUnsupported,
+              };
+              if (!check.checkStage || check.checkStage === 'done') return null;
+              return (
+                <div className="file-check" key={path}>
+                  <span>{stages[check.checkStage]}</span>
+                  <span className="file-check-path" title={path}>{path}</span>
+                  {check.checkStage === 'remote' && !total && (
+                    <strong>{Math.max(0, Math.floor((nowTick - Date.parse(check.time)) / 1000))} s</strong>
+                  )}
+                  {total > 0 && <strong>{formatBytes(done)} / {formatBytes(total)} · {formatPercent(done, total)}</strong>}
+                </div>
+              );
+            })}
             <progress max={downloadProgress.totalBytes || 1} value={downloadProgress.doneBytes || 0} />
           </div>
         )}

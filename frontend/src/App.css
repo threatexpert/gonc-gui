@@ -1729,6 +1729,24 @@ input[type="checkbox"] {
   white-space: nowrap;
 }
 
+.file-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.file-check-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-muted);
+}
+
 .progress-rate {
   margin-left: auto;
   font-variant-numeric: tabular-nums;

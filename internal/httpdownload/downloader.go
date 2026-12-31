@@ -53,6 +53,10 @@ type Config struct {
 }
 
 type Event struct {
+	CheckStage   string `json:"checkStage,omitempty"`
+	CheckedBytes int64  `json:"checkedBytes,omitempty"`
+	CheckTotal   int64  `json:"checkTotal,omitempty"`
+
 	Type             string `json:"type"`
 	Level            string `json:"level"`
 	Message          string `json:"message"`
@@ -111,6 +115,7 @@ func (e httpStatusError) Error() string {
 var (
 	errLocalWrite          = errors.New("cannot update local file")
 	errManifestUnsupported = errors.New("BLAKE3 manifest unsupported")
+	errManifestRead        = errors.New("sender failed to read file during verification")
 	errRangeUnsupported    = errors.New("range repair unsupported")
 	errUnsupportedEncoding = errors.New("unsupported content encoding")
 )
@@ -479,8 +484,19 @@ func (d *Downloader) downloadOne(ctx context.Context, client *http.Client, file 
 	}
 
 	if d.cfg.Resume && localExists {
-		repaired, downloadedBytes, err := d.repairFile(ctx, client, downloadURL, localPath, file, localSize, sink)
-		if errors.Is(err, errManifestUnsupported) {
+		check := newVerificationProgress(file.Path, sink)
+		defer check.update("done", 0, 0)
+		repaired, downloadedBytes, err := d.repairFile(ctx, client, downloadURL, localPath, file, localSize, sink, check)
+		if errors.Is(err, errManifestUnsupported) || errors.Is(err, errManifestRead) {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			stage, reason := "full-manifest", "BLAKE3 manifest unavailable"
+			if errors.Is(err, errManifestRead) {
+				stage, reason = "full-read", errManifestRead.Error()
+			}
+			check.update(stage, 0, 0)
+			emit(sink, "log", "info", fmt.Sprintf("Repair check unavailable for %s: %s; falling back to full download", file.Path, reason))
 			return d.downloadFullFile(ctx, client, downloadURL, localPath, file, localSize == file.Size, sink)
 		}
 		if err != nil {
@@ -494,7 +510,6 @@ func (d *Downloader) downloadOne(ctx context.Context, client *http.Client, file 
 			}
 			return nil
 		}
-		emit(sink, "log", "info", fmt.Sprintf("BLAKE3 repair unavailable or inefficient for %s; re-downloading full file", file.Path))
 	}
 
 	return d.downloadFullFile(ctx, client, downloadURL, localPath, file, false, sink)
@@ -664,12 +679,9 @@ func (r repairRange) endInclusive() int64 {
 	return r.Offset + r.Size - 1
 }
 
-func (d *Downloader) repairFile(ctx context.Context, client *http.Client, downloadURL, localPath string, file FileInfo, localSize int64, sink Sink) (bool, int64, error) {
-	manifest, plan, err := d.prepareRepairPlan(ctx, client, downloadURL, localPath, file, localSize, sink)
+func (d *Downloader) repairFile(ctx context.Context, client *http.Client, downloadURL, localPath string, file FileInfo, localSize int64, sink Sink, check *verificationProgress) (bool, int64, error) {
+	manifest, plan, err := d.prepareRepairPlan(ctx, client, downloadURL, localPath, file, localSize, check)
 	if err != nil {
-		if errors.Is(err, errManifestUnsupported) {
-			emit(sink, "log", "info", fmt.Sprintf("Repair check unavailable for %s: server does not provide BLAKE3 manifest; falling back to full download", file.Path))
-		}
 		return false, 0, err
 	}
 	if localSize == manifest.Size && len(plan.Ranges) == 0 {
@@ -681,11 +693,19 @@ func (d *Downloader) repairFile(ctx context.Context, client *http.Client, downlo
 	}
 
 	if plan.Kind == repairPlanSparse && shouldRedownload(manifest.Size, plan.DirtyBytes, plan.DirtyRangeCount) {
-		emit(sink, "log", "info", fmt.Sprintf("Repair check for %s: local=%s remote=%s, %d dirty range(s) totaling %s; full download selected",
-			file.Path, formatBytes(localSize), formatBytes(manifest.Size), plan.DirtyRangeCount, formatBytes(plan.DirtyBytes)))
+		stage := "full-size"
+		reason := "dirty bytes exceed 50% of remote size"
+		if plan.DirtyRangeCount > maxRepairRangeCount {
+			reason = fmt.Sprintf("dirty ranges exceed %d", maxRepairRangeCount)
+			stage = "full-ranges"
+		}
+		check.update(stage, 0, 0)
+		emit(sink, "log", "info", fmt.Sprintf("Repair check for %s: local=%s remote=%s, %d dirty range(s) totaling %s; full download selected (%s)",
+			file.Path, formatBytes(localSize), formatBytes(manifest.Size), plan.DirtyRangeCount, formatBytes(plan.DirtyBytes), reason))
 		return false, 0, nil
 	}
 
+	check.update("done", 0, 0)
 	keptBytes := manifest.Size - plan.TransferBytes
 	if keptBytes < 0 {
 		keptBytes = 0
@@ -710,6 +730,8 @@ func (d *Downloader) repairFile(ctx context.Context, client *http.Client, downlo
 	for _, repairRange := range plan.Ranges {
 		if err := d.downloadRange(ctx, client, downloadURL, out, file.Path, repairRange, sink); err != nil {
 			if errors.Is(err, errRangeUnsupported) {
+				check.update("full-range-unsupported", 0, 0)
+				emit(sink, "log", "info", fmt.Sprintf("Range request unsupported for %s; downloading full file", file.Path))
 				return false, 0, nil
 			}
 			return false, 0, err
@@ -728,60 +750,84 @@ func (d *Downloader) repairFile(ctx context.Context, client *http.Client, downlo
 	return true, plan.TransferBytes, nil
 }
 
-func (d *Downloader) prepareRepairPlan(ctx context.Context, client *http.Client, downloadURL, localPath string, file FileInfo, localSize int64, sink Sink) (*blake3Manifest, repairPlan, error) {
+func (d *Downloader) prepareRepairPlan(ctx context.Context, client *http.Client, downloadURL, localPath string, file FileInfo, localSize int64, check *verificationProgress) (*blake3Manifest, repairPlan, error) {
 	manifestLimit := int64(0)
 	if localSize < file.Size {
 		manifestLimit = localSize
 	}
 
-	manifest, err := d.fetchManifest(ctx, client, downloadURL, manifestLimit)
+	manifest, err := d.fetchManifest(ctx, client, downloadURL, manifestLimit, check)
 	if err != nil && manifestLimit > 0 && errors.Is(err, errManifestUnsupported) {
-		manifest, err = d.fetchManifest(ctx, client, downloadURL, 0)
+		manifest, err = d.fetchManifest(ctx, client, downloadURL, 0, check)
 	}
 	if err != nil {
 		return nil, repairPlan{}, err
 	}
-	if manifest.Size != file.Size || !manifest.ModTime.Equal(file.ModTime) {
-		file.Size = manifest.Size
-		file.ModTime = manifest.ModTime
-	}
-
-	if localSize < manifest.Size {
-		plan, ok, err := planTailResume(localPath, localSize, manifest)
-		if err != nil {
-			return nil, repairPlan{}, err
-		}
-		if ok {
-			return manifest, plan, nil
-		}
-		emit(sink, "log", "info", fmt.Sprintf("Tail resume check for %s did not prove a clean prefix; requesting full repair manifest", file.Path))
-		if !manifest.isFull() {
-			manifest, err = d.fetchManifest(ctx, client, downloadURL, 0)
-			if err != nil {
-				return nil, repairPlan{}, err
-			}
-			if manifest.Size != file.Size || !manifest.ModTime.Equal(file.ModTime) {
-				file.Size = manifest.Size
-				file.ModTime = manifest.ModTime
-			}
-		}
-	}
-
-	plan, err := planRepair(localPath, localSize, manifest)
-	if err != nil {
-		return nil, repairPlan{}, err
-	}
-	return manifest, plan, nil
+	plan, err := planRepair(ctx, localPath, localSize, manifest, check)
+	return manifest, plan, err
 }
 
-func (m *blake3Manifest) isFull() bool {
-	if m == nil {
-		return false
-	}
-	return m.ManifestSize <= 0 || m.ManifestSize >= m.Size
+// Verification has its own counters: hashed bytes are neither downloaded nor
+// known to be reusable until the repair plan has been selected.
+const verificationInterval = 250 * time.Millisecond
+
+type verificationProgress struct {
+	path string
+	sink Sink
+
+	mu          sync.Mutex
+	timer       *time.Timer
+	stage       string
+	done, total int64
+	last        time.Time
 }
 
-func (d *Downloader) fetchManifest(ctx context.Context, client *http.Client, downloadURL string, limitSize int64) (*blake3Manifest, error) {
+func newVerificationProgress(path string, sink Sink) *verificationProgress {
+	p := &verificationProgress{path: path, sink: sink, stage: "remote"}
+	if sink != nil {
+		// A buffered sender may not send even a header for several minutes.
+		// Show the latest snapshot if this check outlives the initial delay.
+		p.timer = time.AfterFunc(verificationInterval, func() {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if p.stage != "done" && p.last.IsZero() {
+				p.emitLocked()
+			}
+		})
+	}
+	return p
+}
+
+func (p *verificationProgress) update(stage string, done, total int64) {
+	if p.sink == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	previous := p.stage
+	p.stage, p.done, p.total = stage, done, total
+	switch stage {
+	case "done":
+		if p.timer != nil {
+			p.timer.Stop()
+		}
+		if previous == "done" || p.last.IsZero() {
+			return
+		}
+	case "remote", "local":
+		if p.last.IsZero() || (previous == stage && done < total && time.Since(p.last) < verificationInterval) {
+			return
+		}
+	}
+	p.emitLocked()
+}
+
+func (p *verificationProgress) emitLocked() {
+	p.last = time.Now()
+	p.sink(Event{Type: "verification", Level: "info", Time: p.last.Format(time.RFC3339Nano), CurrentFile: p.path, CheckStage: p.stage, CheckedBytes: p.done, CheckTotal: p.total})
+}
+
+func (d *Downloader) fetchManifest(ctx context.Context, client *http.Client, downloadURL string, limitSize int64, check *verificationProgress) (*blake3Manifest, error) {
 	manifestURL, err := url.Parse(downloadURL)
 	if err != nil {
 		return nil, err
@@ -824,6 +870,8 @@ func (d *Downloader) fetchManifest(ctx context.Context, client *http.Client, dow
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
 	var manifest blake3Manifest
+	var covered, offset int64
+	seenHeader := false
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		var typed struct {
@@ -834,6 +882,10 @@ func (d *Downloader) fetchManifest(ctx context.Context, client *http.Client, dow
 		}
 		switch typed.Type {
 		case "file":
+			if seenHeader {
+				return nil, errManifestUnsupported
+			}
+			seenHeader = true
 			var header struct {
 				Type         string `json:"type"`
 				Path         string `json:"path"`
@@ -851,18 +903,35 @@ func (d *Downloader) fetchManifest(ctx context.Context, client *http.Client, dow
 			if err != nil {
 				return nil, errManifestUnsupported
 			}
+			if header.Size < 0 || header.ManifestSize < 0 || header.ManifestSize > header.Size {
+				return nil, errManifestUnsupported
+			}
 			manifest.Path = header.Path
 			manifest.Size = header.Size
 			manifest.ModTime = modTime
 			manifest.BlockSize = normalizeManifestBlockSize(header.BlockSize)
 			manifest.ManifestSize = header.ManifestSize
 			manifest.LimitSize = header.LimitSize
+			covered = manifest.ManifestSize
+			if covered == 0 {
+				covered = manifest.Size
+			}
+			if covered < manifest.Size && (limitSize == 0 || covered < limitSize || covered%manifest.BlockSize != 0) {
+				return nil, errManifestUnsupported
+			}
+		case "manifest_read_error":
+			return nil, errManifestRead
 		case "block":
 			var block blake3Block
 			if err := json.Unmarshal(line, &block); err != nil {
 				return nil, errManifestUnsupported
 			}
+			if !seenHeader || offset >= covered || block.Index != len(manifest.Blocks) || block.Offset != offset || block.Size != min(manifest.BlockSize, covered-offset) {
+				return nil, errManifestUnsupported
+			}
 			manifest.Blocks = append(manifest.Blocks, block)
+			offset += block.Size
+			check.update("remote", offset, covered)
 		default:
 			return nil, errManifestUnsupported
 		}
@@ -870,146 +939,66 @@ func (d *Downloader) fetchManifest(ctx context.Context, client *http.Client, dow
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
-	if manifest.BlockSize <= 0 || manifest.Size < 0 || manifest.ManifestSize > manifest.Size || manifest.ManifestSize < 0 {
-		return nil, errManifestUnsupported
-	}
-	covered := manifest.Size
-	if manifest.ManifestSize > 0 {
-		covered = manifest.ManifestSize
-	}
-	var offset int64
-	for i, block := range manifest.Blocks {
-		if offset >= covered || block.Index != i || block.Offset != offset || block.Size != min(manifest.BlockSize, covered-offset) {
-			return nil, errManifestUnsupported
-		}
-		offset += block.Size
-	}
-	if offset != covered || (covered < manifest.Size && (limitSize == 0 || covered < limitSize)) {
+	if !seenHeader || offset != covered {
 		return nil, errManifestUnsupported
 	}
 	return &manifest, nil
 }
 
-func planTailResume(localPath string, localSize int64, manifest *blake3Manifest) (repairPlan, bool, error) {
-	if manifest == nil || localSize >= manifest.Size {
-		return repairPlan{}, false, nil
-	}
-	blockSize := normalizeManifestBlockSize(manifest.BlockSize)
-	prefixSize := localSize / blockSize * blockSize
-	localBlocks, err := localBlockHashes(localPath, prefixSize, blockSize)
-	if err != nil {
-		return repairPlan{}, false, err
-	}
-	remoteBlocks := make(map[int]blake3Block, len(manifest.Blocks))
-	for _, block := range manifest.Blocks {
-		remoteBlocks[block.Index] = block
-	}
-	for _, localBlock := range localBlocks {
-		remoteBlock, ok := remoteBlocks[localBlock.Index]
-		if !ok || remoteBlock.Offset != localBlock.Offset || remoteBlock.Size != localBlock.Size || remoteBlock.Hash != localBlock.Hash {
-			return repairPlan{}, false, nil
-		}
-	}
-	transferBytes := manifest.Size - prefixSize
-	if transferBytes <= 0 {
-		return repairPlan{Kind: repairPlanTailResume}, true, nil
-	}
-	return repairPlan{
-		Ranges:        []repairRange{{Offset: prefixSize, Size: transferBytes}},
-		TransferBytes: transferBytes,
-		Kind:          repairPlanTailResume,
-	}, true, nil
-}
-
-func planRepair(localPath string, localSize int64, manifest *blake3Manifest) (repairPlan, error) {
-	compareSize := localSize
-	if compareSize > manifest.Size {
-		compareSize = manifest.Size
-	}
-	localBlocks, err := localBlockHashes(localPath, compareSize, manifest.BlockSize)
+func planRepair(ctx context.Context, localPath string, localSize int64, manifest *blake3Manifest, check *verificationProgress) (repairPlan, error) {
+	file, err := os.Open(localPath)
 	if err != nil {
 		return repairPlan{}, err
 	}
-
-	var ranges []repairRange
-	var dirtyRanges []repairRange
-	for _, remoteBlock := range manifest.Blocks {
-		needsDownload := remoteBlock.Offset+remoteBlock.Size > localSize
-		dirty := false
-		if !needsDownload {
-			if remoteBlock.Index >= len(localBlocks) {
-				needsDownload = true
-				dirty = true
-			} else {
-				localBlock := localBlocks[remoteBlock.Index]
-				needsDownload = localBlock.Size != remoteBlock.Size || localBlock.Hash != remoteBlock.Hash
-				dirty = needsDownload
-			}
-		}
-		if needsDownload {
-			repairRange := repairRange{Offset: remoteBlock.Offset, Size: remoteBlock.Size}
-			ranges = append(ranges, repairRange)
-			if dirty {
-				dirtyRanges = append(dirtyRanges, repairRange)
-			}
-		}
-	}
-	ranges = mergeRanges(ranges)
-	dirtyRanges = mergeRanges(dirtyRanges)
-	var transferBytes int64
-	for _, repairRange := range ranges {
-		transferBytes += repairRange.Size
-	}
-	var dirtyBytes int64
-	for _, repairRange := range dirtyRanges {
-		dirtyBytes += repairRange.Size
-	}
-	kind := repairPlanSparse
-	if transferBytes == 0 && localSize > manifest.Size {
-		kind = repairPlanTruncateOnly
-	}
-	return repairPlan{
-		Ranges:          ranges,
-		TransferBytes:   transferBytes,
-		DirtyBytes:      dirtyBytes,
-		DirtyRangeCount: len(dirtyRanges),
-		Kind:            kind,
-	}, nil
-}
-
-func localBlockHashes(localPath string, fileSize, blockSize int64) ([]blake3Block, error) {
-	if fileSize < 0 {
-		return nil, fmt.Errorf("negative file size")
-	}
-	blockSize = normalizeManifestBlockSize(blockSize)
-	blockCount := int((fileSize + blockSize - 1) / blockSize)
-	blocks := make([]blake3Block, 0, blockCount)
-	file, err := os.Open(localPath)
-	if err != nil {
-		return nil, err
-	}
 	defer file.Close()
-	buffer := make([]byte, blockSize)
-	for index := 0; index < blockCount; index++ {
-		offset := int64(index) * blockSize
-		size := blockSize
-		if remaining := fileSize - offset; remaining < size {
-			size = remaining
+
+	// A limited manifest covers every reusable block. A partial local block
+	// must be replaced along with the missing tail regardless of its hash.
+	compareSize := manifest.Size
+	if localSize < manifest.Size {
+		compareSize = localSize / manifest.BlockSize * manifest.BlockSize
+	}
+	check.update("local", 0, compareSize)
+	buffer := make([]byte, min(compareSize, manifest.BlockSize))
+	var ranges []repairRange
+	for _, block := range manifest.Blocks {
+		if err := ctx.Err(); err != nil {
+			return repairPlan{}, err
 		}
-		chunk := buffer[:size]
+		if block.Offset >= compareSize {
+			break
+		}
+		chunk := buffer[:block.Size]
 		if _, err := io.ReadFull(file, chunk); err != nil {
-			return nil, err
+			return repairPlan{}, err
 		}
 		sum := blake3.Sum256(chunk)
-		blocks = append(blocks, blake3Block{
-			Type:   "block",
-			Index:  index,
-			Offset: offset,
-			Size:   size,
-			Hash:   hex.EncodeToString(sum[:]),
-		})
+		if hex.EncodeToString(sum[:]) != block.Hash {
+			ranges = append(ranges, repairRange{Offset: block.Offset, Size: block.Size})
+		}
+		check.update("local", block.Offset+block.Size, compareSize)
 	}
-	return blocks, nil
+	if err := ctx.Err(); err != nil {
+		return repairPlan{}, err
+	}
+	ranges = mergeRanges(ranges)
+	plan := repairPlan{Kind: repairPlanSparse, DirtyRangeCount: len(ranges)}
+	for _, r := range ranges {
+		plan.DirtyBytes += r.Size
+	}
+	plan.TransferBytes = plan.DirtyBytes
+	if localSize < manifest.Size {
+		if len(ranges) == 0 {
+			plan.Kind = repairPlanTailResume
+		}
+		tail := repairRange{Offset: compareSize, Size: manifest.Size - compareSize}
+		ranges = mergeRanges(append(ranges, tail))
+		plan.TransferBytes += tail.Size
+	} else if localSize > manifest.Size && len(ranges) == 0 {
+		plan.Kind = repairPlanTruncateOnly
+	}
+	plan.Ranges = ranges
+	return plan, nil
 }
 
 func normalizeManifestBlockSize(blockSize int64) int64 {
@@ -1049,7 +1038,7 @@ func shouldRedownload(remoteSize, transferBytes int64, rangeCount int) bool {
 	if remoteSize == 0 {
 		return false
 	}
-	return rangeCount > maxRepairRangeCount || transferBytes*2 > remoteSize
+	return rangeCount > maxRepairRangeCount || transferBytes > remoteSize/2
 }
 
 func (d *Downloader) downloadRange(ctx context.Context, client *http.Client, downloadURL string, out *os.File, filePath string, repairRange repairRange, sink Sink) error {

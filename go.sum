@@ -108,8 +108,8 @@ github.com/threatexpert/flowrelay v1.0.5 h1:1g27nfQysbMr9U559Kdolp8n8OHaBPxR4wfj
 github.com/threatexpert/flowrelay v1.0.5/go.mod h1:D2u5/AB1xrf8cUIUsFUoH/NQexrJQ8GFyh45RlMVD/M=
 github.com/threatexpert/go-winpty v1.0.3 h1:RVji3LYT4qDHMKnsLeiqRkfJd3WBB/yASUmfDDGhwE4=
 github.com/threatexpert/go-winpty v1.0.3/go.mod h1:gnsSaUlz6zumcKjLreCFuulz+dOzVp/OIZI8r/CuA1c=
-github.com/threatexpert/gonc/v2 v2.6.20 h1:rmA/kgRs4lL5XTZVQNzZ/a4tr1RD80tD3lyO7cWZmoc=
-github.com/threatexpert/gonc/v2 v2.6.20/go.mod h1:6zG/k69a/CWpYmyOA0K0x0H+VwNOP7bxole5gP1K034=
+github.com/threatexpert/gonc/v2 v2.6.21 h1:GfcWReZVhQ72b1dqd2pScusy8KFMuZ4gTeprkNnBmNI=
+github.com/threatexpert/gonc/v2 v2.6.21/go.mod h1:6zG/k69a/CWpYmyOA0K0x0H+VwNOP7bxole5gP1K034=
 github.com/tjfoc/gmsm v1.4.1 h1:aMe1GlZb+0bLjn+cKTPEvvn9oUEBlJitaZiiBwsbgho=
 github.com/tjfoc/gmsm v1.4.1/go.mod h1:j4INPkHWMrhJb38G+J6W4Tw0AbuN8Thu3PbdVYhVcTE=
 github.com/tkrajina/go-reflector v0.5.8 h1:yPADHrwmUbMq4RGEyaOUpz2H90sRsETNVpjzo3DLVQQ=
